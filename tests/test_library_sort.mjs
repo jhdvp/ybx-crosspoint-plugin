@@ -60,7 +60,7 @@ test('preferences sort the root browse and supported shelves of the shipped cata
     for (const url of shelves(device)) {
       shelfSort(url, mode);
       assert.ok(url.includes('page={page}') && url.includes('limit={limit}'), url);
-      assert.ok(url.includes('page_size=10') && url.includes('v=1.7.2'), url);
+      assert.ok(url.includes('page_size=10') && url.includes('v=1.7.3'), url);
     }
     // The two shelves that ship with a fixed order keep advertising it.
     assert.match(device.browse.lists[9].url, /&sort=title$/);

@@ -41,7 +41,7 @@ const SID = 'sid-SECRET-4711';
 const ACCESS = 'cp_test';
 const DEVICE = {
   download: {
-    url: 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.2',
+    url: 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.3',
     method: 'GET',
     headers: { Authorization: 'Bearer {token}' },
     dest_dir: '/books/ybx',
@@ -123,7 +123,7 @@ function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDevic
     Boolean, Math, Promise, profile, section: element,
     document: { createElement: element },
     message: (...args) => messages.push(args),
-    version: async () => '1.7.2',
+    version: async () => '1.7.3',
     btoa: globalThis.btoa, TextEncoder: globalThis.TextEncoder,
     token: pluginToken ? { access_token: pluginToken.access_token } : null,
     readSleepDevice: async () => {
@@ -414,7 +414,7 @@ test('401, 403, 404, transport and empty answers fall back to the YBX server URL
     assert.equal(typeof result.fallback, 'string');
     const server = h.byHost('my.ybx.app').at(-1);
     assert.equal(server.kind, 'fetch');
-    assert.equal(server.url, 'https://my.ybx.app/api/v1/crosspoint/books/litres--4711/download?v=1.7.2');
+    assert.equal(server.url, 'https://my.ybx.app/api/v1/crosspoint/books/litres--4711/download?v=1.7.3');
     assert.deepEqual(server.headers, { Authorization: 'Bearer ' + ACCESS });
     assert.equal(server.path, '/books/ybx/litres--4711 - Темная башня. Стрелец.epub');
     assert.equal(h.writes.length, 0, 'a server fallback must not write the direct sidecar');
@@ -573,15 +573,15 @@ test('without fetchToSd nothing is requested from LitRes', async () => {
 
 test('the fallback refuses a template it cannot fill or a host it does not own', async () => {
   const cases = [
-    ['unfilled template', 'https://my.ybx.app/api/v1/crosspoint/books/{id}/{title}/download?v=1.7.2',
+    ['unfilled template', 'https://my.ybx.app/api/v1/crosspoint/books/{id}/{title}/download?v=1.7.3',
       'адрес YBX не заполнен'],
-    ['foreign host', 'https://attacker.example/api/v1/crosspoint/books/{id}/download?v=1.7.2',
+    ['foreign host', 'https://attacker.example/api/v1/crosspoint/books/{id}/download?v=1.7.3',
       'адрес YBX не из пары зеркал'],
-    ['plain http', 'http://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.2',
+    ['plain http', 'http://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.3',
       'адрес YBX не из пары зеркал'],
-    ['other path', 'https://my.ybx.app/api/v1/books/{id}/download?v=1.7.2',
+    ['other path', 'https://my.ybx.app/api/v1/books/{id}/download?v=1.7.3',
       'адрес YBX не из пары зеркал'],
-    ['userinfo', 'https://u:p@my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.2',
+    ['userinfo', 'https://u:p@my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.3',
       'адрес YBX не из пары зеркал'],
   ];
   for (const [label, url, reason] of cases) {
@@ -700,5 +700,5 @@ test('the module ships no console logging, uses Bearer on the session route, and
   assert.ok(litres.includes('writeLitresSidecar') && litres.includes("api.writeFile(dest + '.meta.json'"));
   assert.doesNotMatch(litres, /writeJson|config\.json|TOKEN_PATH|pluginFile/);
   assert.equal(JSON.parse(readFileSync('ybx.crosspoint-plugin/device.json', 'utf8'))
-    .download.url, 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.2');
+    .download.url, 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.3');
 });

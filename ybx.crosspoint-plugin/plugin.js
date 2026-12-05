@@ -766,7 +766,9 @@ CrossPoint.registerPlugin(async (container, api) => {
     } else {
       const list = document.createElement('div');
       list.className = 'ybx-list';
-      books.slice(0, 4).forEach((book) => {
+      // «Продолжить чтение» целиком, а не первые четыре: у каждой книги ЛитРес
+      // должна быть кнопка прямой загрузки, иначе часть полок недостижима.
+      books.forEach((book) => {
         const card = document.createElement('div');
         card.className = 'ybx-book';
         const b = document.createElement('b'); b.textContent = book.title || 'Без названия';
@@ -849,6 +851,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     profile.replaceChildren();
     renderStats(summary, calendar);
     renderAchievements(achievements);
+    renderLitresLibrary();
   }
 
   // The profile data the book card returns to, so «назад» re-renders without a reload.
@@ -922,28 +925,14 @@ CrossPoint.registerPlugin(async (container, api) => {
       // Кнопка есть только у записей ЛитРес: остальные и так идут через сервер.
       const actions = document.createElement('div');
       actions.className = 'ybx-actions';
-      const downloadButton = document.createElement('button');
-      downloadButton.type = 'button';
-      downloadButton.textContent = 'Скачать с ЛитРес на ридер';
-      downloadButton.onclick = async () => {
-        downloadButton.disabled = true;
-        message('Скачиваем книгу на ридер…');
-        try {
-          const result = await downloadLitresBook({ id: bookId, title: detail.title });
-          if (result.ok && result.via === 'litres') {
-            message('Книга скачана с ЛитРес: ' + result.path, 'ok');
-          } else if (result.ok) {
-            message('Напрямую не вышло (' + result.fallback + '), книга скачана через сервер YBX.', 'ok');
-          } else {
-            message('Не удалось скачать книгу: ' + (result.reason || 'нет ответа'), 'err');
-          }
-        } catch (error) {
-          message('Не удалось скачать книгу: ' + error.message, 'err');
-        } finally {
-          downloadButton.disabled = false;
-        }
-      };
-      actions.appendChild(downloadButton);
+      actions.appendChild(litresDownloadButton({
+        id: bookId,
+        title: detail.title,
+        subscription: detail.subscription,
+        provider: detail.provider,
+        source: detail.source,
+        list_title: detail.list_title,
+      }));
       card.appendChild(actions);
     }
     wrap.appendChild(card);
@@ -972,6 +961,110 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
   }
 
+  // Одна кнопка «Скачать с ЛитРес на ридер»: прямая попытка, при любой неудаче —
+  // сервер YBX. Общая для карточки книги и библиотеки ЛитРес, чтобы исход был
+  // один и тот же, а сообщение честно называло причину резервного пути.
+  const litresDownloadButton = (record, label) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label || 'Скачать с ЛитРес на ридер';
+    button.onclick = async () => {
+      const caption = button.textContent;
+      button.disabled = true;
+      button.textContent = 'Скачиваем…';
+      message('Скачиваем книгу на ридер…');
+      try {
+        const result = await downloadLitresBook(record);
+        if (result.ok && result.via === 'litres') {
+          message('Книга скачана с ЛитРес: ' + result.path, 'ok');
+        } else if (result.ok) {
+          message('Напрямую не вышло (' + result.fallback + '), книга скачана через сервер YBX.', 'ok');
+        } else {
+          message('Не удалось скачать книгу: ' + (result.reason || 'нет ответа'), 'err');
+        }
+      } catch (error) {
+        message('Не удалось скачать книгу: ' + error.message, 'err');
+      } finally {
+        button.disabled = false;
+        button.textContent = caption;
+      }
+    };
+    return button;
+  };
+
+  // Библиотека ЛитРес в веб-панели: полки «Купленные» и «Подписка» с прямой
+  // загрузкой на каждую книгу. «Продолжить чтение» показывает только те книги,
+  // у которых уже есть прогресс, — а цель функции как раз та, которой на
+  // ридере ещё нет. Карты грузятся по кнопке, чтобы не платить лишним
+  // сетевым запросом за каждое открытие профиля.
+  async function loadLitresShelf(path, subscription, listTitle, tokenValue) {
+    const data = await relay(path, tokenValue).catch(() => null);
+    const items = data && Array.isArray(data.items) ? data.items : [];
+    return items.filter((item) => item && litresArtId(item.id)).map((item) => ({
+      id: String(item.id), title: item.title, author: item.author,
+      subscription, provider: 'litres', list_title: listTitle,
+    }));
+  }
+
+  async function renderLitresLibrary() {
+    if (typeof deviceApi.fetchToSd !== 'function' || !token || !token.access_token) return;
+    const v = await version();
+    const tail = v ? '&v=' + encodeURIComponent(v) : '';
+    const shelves = [
+      { path: '/api/v1/crosspoint/litres/catalog?page=1&limit=40&page_size=10&stock=1' + tail,
+        subscription: false, title: 'ЛитРес — Купленные' },
+      { path: '/api/v1/crosspoint/litres/subscription?page=1&limit=40&page_size=10&stock=1' + tail,
+        subscription: true, title: 'ЛитРес — Подписка' },
+    ];
+    const wrap = section('ЛитРес — прямая загрузка');
+    const note = document.createElement('p');
+    note.className = 'ybx-hint';
+    note.style.marginTop = '0';
+    note.textContent = 'Книги ЛитРес можно скачать на ридер напрямую с витрины, '
+      + 'не дожидаясь копии на сервере YBX.';
+    const load = document.createElement('button');
+    load.type = 'button';
+    load.textContent = 'Показать мои книги ЛитРес';
+    const holder = document.createElement('div');
+    holder.className = 'ybx-list';
+    holder.style.marginTop = '10px';
+    holder.hidden = true;
+    load.onclick = async () => {
+      load.disabled = true;
+      load.textContent = 'Загружаем…';
+      try {
+        const lists = await Promise.all(shelves.map((shelf) =>
+          loadLitresShelf(shelf.path, shelf.subscription, shelf.title, token.access_token)));
+        const books = lists.flat();
+        holder.replaceChildren();
+        if (!books.length) {
+          const empty = document.createElement('p');
+          empty.className = 'ybx-hint';
+          empty.textContent = 'Нет книг ЛитРес в аккаунте.';
+          holder.appendChild(empty);
+        }
+        for (const book of books) {
+          const card = document.createElement('div');
+          card.className = 'ybx-book';
+          const b = document.createElement('b'); b.textContent = book.title || 'Без названия';
+          const author = document.createElement('span'); author.textContent = book.author || '';
+          const actions = document.createElement('div'); actions.className = 'ybx-actions';
+          actions.appendChild(litresDownloadButton(book));
+          card.append(b, author, actions);
+          holder.appendChild(card);
+        }
+        holder.hidden = false;
+        load.hidden = true;
+      } catch (error) {
+        message('Не удалось загрузить библиотеку ЛитРес: ' + error.message, 'err');
+        load.disabled = false;
+        load.textContent = 'Показать мои книги ЛитРес';
+      }
+    };
+    wrap.append(note, load, holder);
+    profile.appendChild(wrap);
+  }
+
   // ── Прямая загрузка ЛитРес ──────────────────────────────────────────────
   // Витрина ЛитРес отдаёт книгу только сессией владельца аккаунта, а чужую
   // сессию со своего сервера YBX пересылать не вправе. Значит ридер берёт её у
@@ -984,6 +1077,13 @@ CrossPoint.registerPlugin(async (container, api) => {
   const LITRES_SUBSCR_URL = 'https://www.litres.ru/download_book_subscr';
   const LITRES_FORMATS = ['epub', 'fb3'];
   const LITRES_DEST_DIR = '/books/ybx';
+  // Ключ сессии попадает в заголовок, а прошивка «setInsecure» сертификат не
+  // проверяет и заголовок не чистит. Значит в SID не должно пройти ни CR/LF,
+  // ни пробела, ни точки с запятой, ни управляющего символа: набор и длина
+  // фиксированы до того, как значение попадёт в Cookie или Session-Id.
+  const LITRES_SID = /^[A-Za-z0-9._:-]{8,256}$/;
+  // Витрина подписки живёт на www, купленное отдаёт catalit — оба свои.
+  const LITRES_DOWNLOAD_HOSTS = ['www.litres.ru', 'catalit.litres.ru'];
 
   // Чужой адрес остаётся чужим: https, список хостов, и ни одного секрета в
   // URL — ключ сессии живёт только в заголовке Cookie.
@@ -1015,42 +1115,63 @@ CrossPoint.registerPlugin(async (container, api) => {
     return null;
   };
 
-  // Ключ устройства берётся из token.json плагина: им ридер уже входит в YBX.
-  // Нет пары id/ключ — прямой загрузки нет, и это не ошибка для читателя.
-  const litresSession = async (credentials) => {
-    if (typeof deviceApi.relay !== 'function') return null;
-    const deviceId = String((credentials && credentials.device_id) || '');
-    const deviceKey = String((credentials && credentials.device_key) || '');
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(deviceId) || !deviceKey) return null;
-    const res = await api.relay('GET',
-      API + '/api/v1/devices/' + encodeURIComponent(deviceId) + '/connectors/litres/session',
-      { Authorization: 'Basic ' + b64(deviceId + ':' + deviceKey) }, '').catch(() => null);
-    // 401/403/404 — привязки или подключённого ЛитРес нет: молча отступаем.
-    if (!res || res.status !== 200) return null;
+  // Сессию владельца ЛитРес ридер берёт у своего сервера ключом плагина cp_...:
+  // тем же токеном он уже входит в /api/v1/crosspoint/*. Маршрут device-scoped и
+  // отвечает no-store. Нет токена, нет relay или сервер не по HTTPS — прямой
+  // загрузки нет; это штатный переход на сервер, а не ошибка читателя.
+  // Возвращает либо сессию, либо { error } с точной причиной для резервного пути.
+  const litresSession = async (bearer) => {
+    if (typeof deviceApi.relay !== 'function') return { error: 'ридер не умеет relay' };
+    if (!/^https:\/\//i.test(API)) return { error: 'адрес сервера не HTTPS' };
+    const tokenKey = String(bearer || '');
+    if (!tokenKey) return { error: 'нет ключа плагина' };
+    const res = await api.relay('GET', API + '/api/v1/crosspoint/litres/session',
+      { Authorization: 'Bearer ' + tokenKey }, '').catch(() => ({ status: 0, body: '' }));
+    // 401/403/404 — привязки или подключённого ЛитРес нет: отступаем с причиной.
+    if (!res || typeof res.status !== 'number' || res.status < 200 || res.status >= 300) {
+      return { error: 'сервер не выдал сессию (HTTP '
+        + ((res && res.status) || 'нет ответа') + ')' };
+    }
     let data;
-    try { data = JSON.parse(res.body); } catch { return null; }
-    const sid = String((data && data.sid) || '');
-    if (!sid || data.provider !== 'litres') return null;
+    try { data = JSON.parse(res.body); } catch { return { error: 'сессия не разобрана' }; }
+    if (!data || data.provider !== 'litres') return { error: 'ЛитРес не подключён' };
+    const sid = String(data.sid || '');
+    if (!LITRES_SID.test(sid)) return { error: 'ключ сессии не подошёл' };
     let apiBase, downloadBase;
     try {
       apiBase = new URL(String(data.api_base || ''));
       downloadBase = new URL(String(data.download_base || ''));
-    } catch { return null; }
+    } catch { return { error: 'адреса сессии не разобраны' }; }
     // Адреса принимаем только свои: https, нужный хост, известный путь, без
     // портов и учётных данных. Дальше они всё равно подставляются константами.
     if (apiBase.protocol !== 'https:' || apiBase.hostname !== 'api.litres.ru'
         || apiBase.port || apiBase.username || apiBase.password
-        || apiBase.pathname.replace(/\/+$/, '') !== LITRES_API_PATH) return null;
-    if (downloadBase.protocol !== 'https:' || downloadBase.hostname !== 'www.litres.ru'
-        || downloadBase.username || downloadBase.password || downloadBase.port) return null;
+        || apiBase.pathname.replace(/\/+$/, '') !== LITRES_API_PATH) return { error: 'адрес API ЛитРес не тот' };
+    if (downloadBase.protocol !== 'https:' || !LITRES_DOWNLOAD_HOSTS.includes(downloadBase.hostname)
+        || downloadBase.username || downloadBase.password || downloadBase.port) return { error: 'адрес загрузки ЛитРес не тот' };
     if (String(data.client_host || '') !== 'www.litres.ru'
-        || !/^[0-9]{1,12}$/.test(String(data.app_id || ''))) return null;
+        || !/^[0-9]{1,12}$/.test(String(data.app_id || ''))) return { error: 'параметры клиента ЛитРес не те' };
     return {
       sid,
       apiBase: 'https://api.litres.ru' + LITRES_API_PATH,
       appId: String(data.app_id),
       clientHost: 'www.litres.ru',
     };
+  };
+
+  // Прошивка кладёт рядом с книгой «{dest}.meta.json» с book_id (device.json:
+  // download.sidecar), и события читалки берут {meta.book_id}. При прямой
+  // загрузке прошивка sidecar не пишет — иначе прогресс книги, скачанной мимо
+  // сервера, до YBX не доходит. Пишем тот же sidecar сами; неудача записи саму
+  // книгу не отменяет, поэтому её не поднимаем до отказа загрузки.
+  const writeLitresSidecar = async (dest, record) => {
+    const bookId = String((record && record.id) || '');
+    if (!dest || !bookId) return false;
+    try {
+      await api.writeFile(dest + '.meta.json', b64(JSON.stringify(
+        { book_id: bookId, provider: 'litres' })));
+      return true;
+    } catch { return false; }
   };
 
   // ЛитРес — не YBX: зеркало сервера к этому адресу неприменимо, поэтому запрос
@@ -1071,7 +1192,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     else headers['Session-Id'] = session.sid;
     const res = await deviceApi.relay('GET', url, headers, '').catch(() => null);
     // relay редиректы не проходит: 3xx для нас отказ, а не новый адрес.
-    if (!res || res.status < 200 || res.status >= 300) return null;
+    // Отсутствующий статус — тоже отказ: undefined не проходит ни одну из границ.
+    if (!res || typeof res.status !== 'number' || res.status < 200 || res.status >= 300) return null;
     let data;
     try { data = JSON.parse(res.body); } catch { return null; }
     const rows = data && data.payload && Array.isArray(data.payload.data) ? data.payload.data
@@ -1126,7 +1248,10 @@ CrossPoint.registerPlugin(async (container, api) => {
     const clean = (value, limit) => String(value || '')
       .replace(/[^0-9A-Za-zА-Яа-яЁё .,'()-]+/g, '_')
       // Прошивка не принимает dest с «..», а точки в заголовках — частость.
-      .replace(/\.\.+/g, '.').replace(/^\.+/, '').trim().slice(0, limit);
+      // Хвост из точек и пробелов снимаем и до, и после обрезки по длине:
+      // заголовок «Война.» плюс расширение давали бы «Война..epub».
+      .replace(/\.\.+/g, '.').replace(/^[.\s]+/, '').slice(0, limit)
+      .replace(/[.\s]+$/, '');
     const title = clean(record && record.title, 80);
     const id = clean(record && record.id, 48);
     const name = title && id ? id + ' - ' + title : title || id;
@@ -1139,8 +1264,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     const art = litresArtId(record && record.id);
     if (!art) return { ok: false, reason: 'запись не из ЛитРес' };
     if (typeof deviceApi.fetchToSd !== 'function') return { ok: false, reason: 'нет fetchToSd' };
-    const session = await litresSession(options.credentials).catch(() => null);
-    if (!session) return { ok: false, reason: 'сессия недоступна' };
+    const session = await litresSession(options.token).catch(() => ({ error: 'сессия не получена' }));
+    if (!session || !session.sid) return { ok: false, reason: (session && session.error) || 'сессия недоступна' };
     // Полку выбирает список файлов: 403 на купленном — это подписка, и наоборот.
     const hint = litresShelfHint(record);
     const kinds = hint === null ? [false, true] : [hint, !hint];
@@ -1160,8 +1285,10 @@ CrossPoint.registerPlugin(async (container, api) => {
     // поэтому ключ сессии не уезжает третьему узлу. Обрезанный или пустой
     // ответ — тоже неудача, и второй полки он не имеет: сервер.
     const bytes = Number(result && result.bytes || 0);
-    if (result && !result.error && result.status >= 200 && result.status < 300
+    if (result && !result.error && typeof result.status === 'number'
+        && result.status >= 200 && result.status < 300
         && result.complete !== false && bytes > 0) {
+      await writeLitresSidecar(path, record);
       return { ok: true, path, format: picked.format, bytes, subscription };
     }
     // 401/403 — не куплено или сессия истекла; сервер знает про свою копию больше.
@@ -1200,24 +1327,39 @@ CrossPoint.registerPlugin(async (container, api) => {
     const path = options.path || litresSdPath(download.dest_dir, record, 'epub');
     if (!path) return { ok: false, reason: 'не удалось составить имя файла' };
     const result = await api.fetchToSd(url, path, headers).catch(() => null);
-    if (downloadFailed(result) || result.complete === false) {
+    if (downloadFailed(result)) {
       return { ok: false, reason: 'сервер ответил HTTP '
         + ((result && result.status) || 'нет ответа') };
     }
-    return { ok: true, path, format: 'epub', bytes: Number(result.bytes || 0) };
+    // Как и на прямом пути: 0 байт или оборванная запись — не успех, иначе карточка
+    // обещает книгу, а на SD пустой файл.
+    const bytes = Number(result.bytes || 0);
+    if (result.complete === false || !(bytes > 0)) {
+      return { ok: false, reason: 'сервер вернул пустой файл' };
+    }
+    return { ok: true, path, format: 'epub', bytes };
   };
 
   // Точка входа панели и внешней задачи: сначала напрямую, при любой неудаче —
-  // через сервер.
+  // через сервер. Прямая загрузка не зависит от device.json: нужен только
+  // каталожный id записи, а папка имеет константу по умолчанию. readSleepDevice
+  // читаем мягко — он бросает на неполном device.json, и это не должно лишать
+  // читателя прямой попытки; на серверный путь без шаблона адрес сам откажет.
   async function downloadLitresBook(record, options = {}) {
-    const device = options.device || await readSleepDevice();
     const credentials = options.credentials || await readPluginToken();
+    const bearer = options.token || (credentials && credentials.access_token)
+      || (token && token.access_token) || '';
+    let device = options.device || null;
+    if (!device) {
+      try { device = await readSleepDevice(); } catch { device = null; }
+    }
     const context = {
       ...options,
       device,
       credentials,
-      token: options.token || (credentials && credentials.access_token) || (token && token.access_token) || '',
-      destDir: options.destDir || (device && device.download && device.download.dest_dir) || LITRES_DEST_DIR,
+      token: bearer,
+      destDir: options.destDir
+        || (device && device.download && device.download.dest_dir) || LITRES_DEST_DIR,
     };
     const direct = await litresDirectDownload(record, context);
     if (direct.ok) return { ...direct, via: 'litres' };

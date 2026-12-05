@@ -14,8 +14,13 @@ function slice(begin, end) {
 
 // The mirror wrapper, the host pairs and the download-failure rule are part of
 // the harness on purpose: LitRes traffic has to prove it never passes through
-// the YBX rewrite, and the fallback has to prove it uses the real gate.
-const code = slice('  const mirrorRequest =', '  const deviceApi = api;')
+// the YBX rewrite, and the fallback has to prove it uses the real gate. API and
+// the base64 encoder run for real (not stubbed): the session URL and the
+// sidecar body are exactly what the module builds, so a test-local value must
+// not shadow them.
+const code = slice('  const API = ', '  // Transport preferences')
+  + slice('  const b64 =', '  const readJson =')
+  + slice('  const mirrorRequest =', '  const deviceApi = api;')
   + slice('  const deviceApi = api;', '  const UPDATE_URL')
   + slice('  const downloadFailed = (result) =>', '  // Same-origin листинг')
   + slice('  const DEVICE_HOST_PAIRS = [', '  function rewriteDeviceHosts')
@@ -25,10 +30,12 @@ globalThis.exposed = {
   actions, session: litresSession, files: litresFileList, pick: litresPickFile,
   url: litresDownloadUrl, path: litresSdPath, direct: litresDirectDownload,
   server: ybxServerDownload, art: litresArtId, shelf: litresShelfHint,
-  isLitresUrl, download: downloadLitresBook, choose: mirrorRequest.choice,
+  isLitresUrl, sidecar: writeLitresSidecar, download: downloadLitresBook,
+  choose: mirrorRequest.choice,
 };`;
 
 const SID = 'sid-SECRET-4711';
+const ACCESS = 'cp_test';
 const DEVICE = {
   download: {
     url: 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.2',
@@ -37,9 +44,12 @@ const DEVICE = {
     dest_dir: '/books/ybx',
   },
 };
-const CREDS = { access_token: 'cp_test', device_id: 'dev-4711', device_key: 'devicekey9' };
+const CREDS = { access_token: ACCESS };
 const BOOK = { id: 'litres--4711', title: 'Темная башня. Стрелец' };
-const SESSION_PATH = '/api/v1/devices/dev-4711/connectors/litres/session';
+const SESSION_PATH = '/api/v1/crosspoint/litres/session';
+const SESSION_URL = 'https://my.ybx.app' + SESSION_PATH;
+const A_SESSION = { sid: SID, apiBase: 'https://api.litres.ru/foundation/api',
+  appId: '115', clientHost: 'www.litres.ru' };
 
 const sessionBody = (overrides = {}) => JSON.stringify({
   provider: 'litres', sid: SID, app_id: '115', client_host: 'www.litres.ru',
@@ -62,11 +72,12 @@ const groupedFiles = JSON.stringify({ payload: { data: [
   ] },
 ] } });
 
-function harness({ responses = {}, choose = 'auto', fetchToSd = true } = {}) {
+function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDeviceThrows = false,
+  pluginToken = CREDS } = {}) {
   const calls = [];
   const actions = {};
   const answer = (url) => {
-    if (url.includes('/connectors/litres/session')) return responses.session ?? { status: 200, body: sessionBody() };
+    if (url.includes(SESSION_PATH)) return responses.session ?? { status: 200, body: sessionBody() };
     if (url.includes('/files/grouped')) return responses.grouped ?? { status: 200, body: groupedFiles };
     if (url.includes('/arts/')) return responses.files ?? { status: 200, body: purchasedFiles };
     if (url.includes('/download_book_subscr')) return responses.subscr ?? { status: 200, bytes: 20480, complete: true };
@@ -84,65 +95,117 @@ function harness({ responses = {}, choose = 'auto', fetchToSd = true } = {}) {
     relay: async (method, url, headers, body) =>
       send('relay', { method, url, headers: { ...headers }, body }),
     registerAction: (name, handler) => { actions[name] = handler; },
+    writeFile: async (path, content) => send('write', { url: path, path, content, headers: {} }),
   };
   if (fetchToSd) {
     deviceApi.fetchToSd = async (url, path, headers) =>
       send('fetch', { url, path, headers: { ...headers } });
   }
   const context = vm.createContext({
-    api: deviceApi, actions, URL, Map, Date, JSON, Error,
-    b64: (text) => Buffer.from(text, 'utf8').toString('base64'),
-    API: 'https://my.ybx.app',
-    token: { access_token: CREDS.access_token },
-    readSleepDevice: async () => responses.device ?? DEVICE,
-    readPluginToken: async () => CREDS,
-    message: () => {},
+    api: deviceApi, actions, URL, Map, Set, Date, JSON, Error, Object, Array, String, Number, RegExp,
+    Boolean, Math, Promise,
+    btoa: globalThis.btoa, TextEncoder: globalThis.TextEncoder,
+    token: pluginToken ? { access_token: pluginToken.access_token } : null,
+    readSleepDevice: async () => {
+      if (sleepDeviceThrows) throw new Error('не удалось прочитать device.json ридера');
+      return responses.device ?? DEVICE;
+    },
+    readPluginToken: async () => pluginToken,
   });
   vm.runInContext(code, context);
   context.exposed.choose(choose);
-  const hostOf = (call) => new URL(call.url).hostname;
-  return { calls, actions, hostOf, byHost: (host) => calls.filter((call) => hostOf(call) === host),
+  const hostOf = (call) => {
+    try { return new URL(call.url).hostname; } catch { return call.url; }
+  };
+  // Evaluated on read: the calls arrive while the test runs, not while it is set up.
+  const net = () => calls.filter((call) => call.kind !== 'write');
+  return { calls, actions, hostOf,
+    get net() { return net(); },
+    get writes() { return calls.filter((call) => call.kind === 'write'); },
+    byHost: (host) => net().filter((call) => hostOf(call) === host),
     litres: context.exposed };
 }
 
-test('the session is asked of the paired YBX origin with the device key', async () => {
+const sidecarBody = (write) => JSON.parse(Buffer.from(write.content, 'base64').toString('utf8'));
+
+test('the session is asked of the paired YBX origin with the plugin bearer token', async () => {
   const h = harness();
-  const session = await h.litres.session(CREDS);
+  const session = await h.litres.session(ACCESS);
   assert.equal(session.sid, SID);
   assert.equal(session.apiBase, 'https://api.litres.ru/foundation/api');
   assert.equal(session.appId, '115');
   assert.equal(h.calls.length, 1);
-  assert.equal(h.calls[0].url, 'https://my.ybx.app' + SESSION_PATH);
+  assert.equal(h.calls[0].url, SESSION_URL);
   assert.equal(h.calls[0].method, 'GET');
-  assert.equal(Buffer.from(h.calls[0].headers.Authorization.slice(6), 'base64').toString(),
-    'dev-4711:devicekey9');
+  assert.equal(h.calls[0].headers.Authorization, 'Bearer ' + ACCESS);
   assert.equal(h.calls[0].headers.Cookie, undefined);
+  assert.equal(h.calls[0].headers['Session-Id'], undefined);
 });
 
-test('without a device key there is no session request at all', async () => {
-  for (const credentials of [null, {}, { device_id: 'dev-4711' }, { device_key: 'k' },
-    { device_id: 'dev/../x', device_key: 'k' }, { device_id: '', device_key: '' }]) {
+test('without a plugin token there is no session request at all', async () => {
+  for (const bearer of ['', null, undefined]) {
     const h = harness();
-    assert.equal(await h.litres.session(credentials), null, JSON.stringify(credentials));
-    assert.equal(h.calls.length, 0, JSON.stringify(credentials));
+    const session = await h.litres.session(bearer);
+    assert.equal(session.sid, undefined);
+    assert.equal(session.error, 'нет ключа плагина');
+    assert.equal(h.calls.length, 0, JSON.stringify(bearer));
   }
 });
 
-test('401, 403, 404 and a transport failure on the session stay silent', async () => {
-  const answers = [{ status: 401, body: '{}' }, { status: 403, body: '{"detail":"только по HTTPS"}' },
-    { status: 404, body: '{"detail":"Источник не подключён"}' }, { status: 0, body: '' },
-    new Error('relay failed'), { status: 200, body: 'not json' },
-    { status: 200, body: '{"provider":"litres","sid":""}' },
-    { status: 200, body: '{"provider":"wb","sid":"' + SID + '"}' }];
-  for (const session of answers) {
+test('the direct and the fallback path both ride the same plugin token', async () => {
+  const h = harness();
+  const result = await h.litres.download(BOOK, { device: DEVICE, credentials: CREDS });
+  assert.equal(result.ok, true);
+  assert.equal(result.via, 'litres');
+  const session = h.byHost('my.ybx.app')[0];
+  assert.equal(session.url, SESSION_URL);
+  assert.equal(session.headers.Authorization, 'Bearer ' + ACCESS);
+});
+
+test('every session refusal is named, not collapsed into one string', async () => {
+  const cases = [
+    ['http 401', { status: 401, body: '{}' }, /401/],
+    ['http 403', { status: 403, body: '{"detail":"только по HTTPS"}' }, /403/],
+    ['http 404', { status: 404, body: '{"detail":"Источник не подключён"}' }, /404/],
+    ['transport', { status: 0, body: '' }, /HTTP/],
+    ['relay throws', new Error('relay failed'), /HTTP/],
+    ['bad json', { status: 200, body: 'not json' }, /не разобрана/],
+    ['empty sid', { status: 200, body: '{"provider":"litres","sid":""}' }, /ключ сессии/],
+    ['wrong provider', { status: 200, body: '{"provider":"wb","sid":"' + SID + '"}' }, /не подключён/],
+  ];
+  const reasons = new Set();
+  for (const [label, session, pattern] of cases) {
     const h = harness({ responses: { session } });
-    assert.equal(await h.litres.session(CREDS), null, String(session.status ?? 'throw'));
+    const declined = await h.litres.session(ACCESS);
+    assert.ok(declined && !declined.sid && declined.error, label);
+    assert.match(declined.error, pattern, label);
+    reasons.add(declined.error);
     const result = await h.litres.download(BOOK, { device: DEVICE, credentials: CREDS });
-    assert.equal(result.ok, true);
-    assert.equal(result.via, 'ybx');
-    assert.equal(result.fallback, 'сессия недоступна');
-    assert.equal(h.byHost('api.litres.ru').length, 0);
+    assert.equal(result.ok, true, label);
+    assert.equal(result.via, 'ybx', label);
+    assert.ok(result.fallback && result.fallback !== 'сессия недоступна', label);
+    assert.equal(h.byHost('api.litres.ru').length, 0, label);
   }
+  assert.ok(reasons.size >= 4, 'refusals must carry distinct reasons, got ' + reasons.size);
+});
+
+test('a sid that could break the header never reaches a LitRes request', async () => {
+  const hostile = ['ab', 'has space here', 'crlf\r\nvalue', 'newline\nvalue',
+    'semicolon;value', 'tab\there', 'a'.repeat(257)];
+  for (const sid of hostile) {
+    const h = harness({ responses: { session: { status: 200, body: sessionBody({ sid }) } } });
+    const declined = await h.litres.session(ACCESS);
+    assert.equal(declined.sid, undefined, JSON.stringify(sid));
+    assert.equal(declined.error, 'ключ сессии не подошёл', JSON.stringify(sid));
+    assert.equal(h.calls.length, 1, JSON.stringify(sid));
+    const result = await h.litres.download({ ...BOOK }, { device: DEVICE, credentials: CREDS });
+    assert.equal(result.via, 'ybx', JSON.stringify(sid));
+    assert.equal(h.byHost('api.litres.ru').length, 0, JSON.stringify(sid));
+  }
+  // A safe sid of the allowed charset and length passes.
+  const good = 'AbCd_Ef.12:345-678';
+  const h = harness({ responses: { session: { status: 200, body: sessionBody({ sid: good }) } } });
+  assert.equal((await h.litres.session(ACCESS)).sid, good);
 });
 
 test('a session that names a non-HTTPS or foreign base is refused', async () => {
@@ -156,65 +219,87 @@ test('a session that names a non-HTTPS or foreign base is refused', async () => 
     ['foreign download host', { download_base: 'https://download.litres.ru/books' }],
     ['suffix trick', { download_base: 'https://www.litres.ru.evil.example/download_book' }],
     ['port in download', { download_base: 'https://www.litres.ru:8443/download_book' }],
+    ['credentials in download', { download_base: 'https://u:p@www.litres.ru/download_book' }],
     ['foreign client host', { client_host: 'attacker.example' }],
     ['non numeric app id', { app_id: 'javascript:1' }],
   ];
   for (const [label, overrides] of refusals) {
     const h = harness({ responses: { session: { status: 200, body: sessionBody(overrides) } } });
-    assert.equal(await h.litres.session(CREDS), null, label);
+    const declined = await h.litres.session(ACCESS);
+    assert.ok(declined && !declined.sid && declined.error, label);
     assert.equal(h.calls.length, 1, label);
   }
 });
 
-test('a purchased book downloads through the Catalit form', async () => {
+test('both www and catalit download hosts are accepted, and the SID still reaches no URL', async () => {
+  for (const download_base of ['https://www.litres.ru/download_book',
+    'https://catalit.litres.ru/pages/catalit_download_book/']) {
+    const h = harness({ responses: { session: { status: 200, body: sessionBody({ download_base }) } } });
+    const session = await h.litres.session(ACCESS);
+    assert.equal(session.sid, SID, download_base);
+    const result = await h.litres.download(BOOK, { device: DEVICE, credentials: CREDS });
+    assert.equal(result.ok, true, download_base);
+    assert.equal(result.via, 'litres', download_base);
+    for (const call of h.calls) {
+      assert.ok(!String(call.url).includes(SID), call.url);
+      if (call.path) assert.ok(!call.path.includes(SID), call.path);
+    }
+  }
+});
+
+test('a purchased book downloads through Catalit and writes the metadata sidecar', async () => {
   const h = harness();
   const result = await h.litres.download(BOOK, { device: DEVICE, credentials: CREDS });
   assert.equal(result.ok, true);
   assert.equal(result.via, 'litres');
   assert.equal(result.subscription, false);
   assert.equal(result.format, 'epub');
-  assert.deepEqual(h.calls.map((call) => call.url), [
-    'https://my.ybx.app' + SESSION_PATH,
+  assert.deepEqual(h.net.map((call) => call.url), [
+    SESSION_URL,
     'https://api.litres.ru/foundation/api/arts/4711/files',
     'https://catalit.litres.ru/pages/catalit_download_book/?art=4711&type=epub',
   ]);
   const fetched = h.byHost('catalit.litres.ru')[0];
   assert.equal(fetched.path, '/books/ybx/litres--4711 - Темная башня. Стрелец.epub');
   assert.deepEqual(fetched.headers, { Cookie: `SID=${SID}` });
+  // The sidecar mirrors device.json download.sidecar: {dest}.meta.json + book_id.
+  assert.equal(h.writes.length, 1);
+  assert.equal(h.writes[0].path, fetched.path + '.meta.json');
+  assert.deepEqual(sidecarBody(h.writes[0]), { book_id: 'litres--4711', provider: 'litres' });
+  assert.equal(JSON.stringify(result).includes(SID), false);
 });
 
-test('a subscription book keeps the name up to the first dot in the storefront path', async () => {
+test('a subscription book keeps the name up to the first dot and writes its sidecar', async () => {
   const h = harness();
   const result = await h.litres.download({ ...BOOK, subscription: true },
     { device: DEVICE, credentials: CREDS });
   assert.equal(result.ok, true);
   assert.equal(result.subscription, true);
-  assert.deepEqual(h.calls.map((call) => call.url), [
-    'https://my.ybx.app' + SESSION_PATH,
+  assert.deepEqual(h.net.map((call) => call.url), [
+    SESSION_URL,
     'https://api.litres.ru/foundation/api/arts/4711/files/grouped',
     'https://www.litres.ru/download_book_subscr/4711/779/'
       + encodeURIComponent('Темная башня') + '.epub',
   ]);
   assert.deepEqual(h.byHost('www.litres.ru')[0].headers, { Cookie: `SID=${SID}` });
+  assert.equal(h.writes.length, 1);
+  assert.deepEqual(sidecarBody(h.writes[0]), { book_id: 'litres--4711', provider: 'litres' });
 });
 
 test('grouped and flat answers are flattened, and only the main file is chosen', async () => {
   const h = harness();
-  const session = { sid: SID, apiBase: 'https://api.litres.ru/foundation/api',
-    appId: '115', clientHost: 'www.litres.ru' };
-  // Полка выбирается по списку: купленное — /files, подписка — /files/grouped.
-  assert.deepEqual({ ...h.litres.pick(await h.litres.files('4711', session, false)) },
+  assert.deepEqual({ ...h.litres.pick(await h.litres.files('4711', A_SESSION, false)) },
     { format: 'epub', stem: 'Темная башня', id: 902 });
-  assert.deepEqual({ ...h.litres.pick(await h.litres.files('4711', session, true)) },
+  assert.deepEqual({ ...h.litres.pick(await h.litres.files('4711', A_SESSION, true)) },
     { format: 'epub', stem: 'Темная башня', id: 779 });
-  const flat = h.calls[0];
+  const flat = h.net[0];
   assert.equal(flat.headers['Session-Id'], SID);
   assert.equal(flat.headers.Cookie, undefined);
   assert.equal(flat.headers['App-Id'], '115');
   assert.equal(flat.headers['Client-Host'], 'www.litres.ru');
   assert.equal(flat.headers['Ui-Language-Code'], 'ru');
   assert.equal(flat.headers.Accept, 'application/json');
-  const grouped = h.calls[1];
+  const grouped = h.net[1];
   assert.equal(grouped.headers.Cookie, `SID=${SID}`);
   assert.equal(grouped.headers['Session-Id'], undefined);
   assert.equal(h.litres.pick([{ extension: 'epub', filename: 'book.epub', is_additional: true }]), null);
@@ -226,7 +311,26 @@ test('grouped and flat answers are flattened, and only the main file is chosen',
     { format: 'fb3', stem: 'book', id: undefined });
 });
 
-test('the SID travels in headers only — never in a URL, a path or a result', async () => {
+test('a listing without a numeric 2xx status is not treated as a success', async () => {
+  // status === undefined used to slip past `res.status < 200 || >= 300`.
+  const h = harness({ responses: { files: { body: purchasedFiles } } });
+  assert.equal(await h.litres.files('4711', A_SESSION, false), null);
+  const status302 = harness({ responses: { files: { status: 302, body: purchasedFiles } } });
+  assert.equal(await status302.litres.files('4711', A_SESSION, false), null);
+  const ok = harness({ responses: { files: { status: 200, body: purchasedFiles } } });
+  assert.ok(Array.isArray(await ok.litres.files('4711', A_SESSION, false)));
+});
+
+test('a status-less listing falls back to the server without a LitRes download', async () => {
+  const h = harness({ responses: { files: { body: purchasedFiles }, grouped: { body: '{}' } } });
+  const result = await h.litres.download(BOOK, { device: DEVICE, credentials: CREDS });
+  assert.equal(result.via, 'ybx');
+  assert.equal(result.fallback, 'нет подходящего файла');
+  assert.equal(h.byHost('catalit.litres.ru').length, 0);
+  assert.equal(h.byHost('www.litres.ru').length, 0);
+});
+
+test('the SID travels in headers only — never in a URL, a path, a file or a result', async () => {
   const cases = [
     [BOOK, 'files', [SID, `SID=${SID}`]],
     [{ ...BOOK, subscription: true }, 'grouped', [`SID=${SID}`, `SID=${SID}`]],
@@ -239,14 +343,14 @@ test('the SID travels in headers only — never in a URL, a path or a result', a
       assert.ok(!call.url.includes(SID), call.url);
       if (call.path) assert.ok(!call.path.includes(SID), call.path);
       if (call.body) assert.ok(!String(call.body).includes(SID), String(call.body));
+      if (call.content) assert.ok(!call.content.includes(SID), 'sidecar body carries a secret');
     }
     assert.equal(JSON.stringify(result).includes(SID), false);
-    assert.equal(JSON.stringify(h.calls.map(({ headers, ...rest }) => rest)).includes(SID), false);
-    const credential = h.calls.flatMap((call) => Object.entries(call.headers)
+    const credential = h.net.flatMap((call) => Object.entries(call.headers)
       .filter(([name]) => /^(cookie|session-id)$/i.test(name)).map(([, value]) => value));
     assert.deepEqual(credential, credentialHeaders, kind);
     const listing = kind === 'files' ? '/arts/4711/files' : '/arts/4711/files/grouped';
-    assert.equal(h.calls.filter((call) => call.url.endsWith(listing)).length, 1);
+    assert.equal(h.net.filter((call) => call.url.endsWith(listing)).length, 1);
   }
 });
 
@@ -256,9 +360,9 @@ test('LitRes hosts are never rewritten onto the YBX mirrors', async () => {
     const result = await h.litres.download({ ...BOOK, subscription: true },
       { device: DEVICE, credentials: CREDS });
     assert.equal(result.ok, true, choice);
-    assert.deepEqual([...new Set(h.calls.map((call) => h.hostOf(call)))],
+    assert.deepEqual([...new Set(h.net.map((call) => h.hostOf(call)))],
       [ybxHost, 'api.litres.ru', 'www.litres.ru'], choice);
-    for (const call of h.calls.filter((call) => /\.litres\.ru$/.test(h.hostOf(call)))) {
+    for (const call of h.net.filter((call) => /\.litres\.ru$/.test(h.hostOf(call)))) {
       assert.equal(call.url.includes('ybx.app'), false, call.url);
     }
   }
@@ -287,11 +391,25 @@ test('401, 403, 404, transport and empty answers fall back to the YBX server URL
     const server = h.byHost('my.ybx.app').at(-1);
     assert.equal(server.kind, 'fetch');
     assert.equal(server.url, 'https://my.ybx.app/api/v1/crosspoint/books/litres--4711/download?v=1.7.2');
-    assert.deepEqual(server.headers, { Authorization: 'Bearer cp_test' });
+    assert.deepEqual(server.headers, { Authorization: 'Bearer ' + ACCESS });
     assert.equal(server.path, '/books/ybx/litres--4711 - Темная башня. Стрелец.epub');
+    assert.equal(h.writes.length, 0, 'a server fallback must not write the direct sidecar');
     const wire = h.calls.map((call) => `${call.url}${call.path || ''}${call.body || ''}`).join('|');
     assert.ok(!wire.includes(SID), JSON.stringify(responses));
   }
+});
+
+test('the server fallback rejects a zero-byte or truncated write as failure', async () => {
+  for (const server of [{ status: 200, bytes: 0, complete: true }, { status: 200, bytes: 512, complete: false }]) {
+    const h = harness({ responses: { server } });
+    const result = await h.litres.server(BOOK, { token: ACCESS, device: DEVICE });
+    assert.equal(result.ok, false, JSON.stringify(server));
+    assert.equal(result.reason, 'сервер вернул пустой файл', JSON.stringify(server));
+  }
+  const ok = harness();
+  const good = await ok.litres.server(BOOK, { token: ACCESS, device: DEVICE });
+  assert.equal(good.ok, true);
+  assert.equal(good.bytes, 4096);
 });
 
 test('one shelf answer is enough: no second file is fetched after a refusal', async () => {
@@ -300,11 +418,11 @@ test('one shelf answer is enough: no second file is fetched after a refusal', as
   const result = await h.litres.download(BOOK, { device: DEVICE, credentials: CREDS });
   assert.equal(result.via, 'ybx');
   assert.equal(result.fallback, 'нет подходящего файла');
-  assert.deepEqual(h.calls.filter((call) => call.url.includes('/arts/')).map((call) => call.url), [
+  assert.deepEqual(h.net.filter((call) => call.url.includes('/arts/')).map((call) => call.url), [
     'https://api.litres.ru/foundation/api/arts/4711/files',
     'https://api.litres.ru/foundation/api/arts/4711/files/grouped',
   ]);
-  assert.equal(h.calls.filter((call) => call.kind === 'fetch'
+  assert.equal(h.net.filter((call) => call.kind === 'fetch'
     && /\.litres\.ru$/.test(h.hostOf(call))).length, 0);
 });
 
@@ -313,8 +431,27 @@ test('a failed download is not retried on the other shelf', async () => {
   const result = await h.litres.download(BOOK, { device: DEVICE, credentials: CREDS });
   assert.equal(result.via, 'ybx');
   assert.match(result.fallback, /HTTP 403/);
-  assert.deepEqual(h.calls.filter((call) => call.url.includes('/arts/')).map((call) => call.url),
+  assert.deepEqual(h.net.filter((call) => call.url.includes('/arts/')).map((call) => call.url),
     ['https://api.litres.ru/foundation/api/arts/4711/files']);
+});
+
+test('a subscription hint from the record reaches /files/grouped first', async () => {
+  const h = harness();
+  const result = await h.litres.download(
+    { ...BOOK, provider: 'litres', list_title: 'ЛитРес — Подписка' },
+    { device: DEVICE, credentials: CREDS });
+  assert.equal(result.ok, true);
+  assert.equal(result.subscription, true);
+  assert.deepEqual(h.net.filter((call) => call.url.includes('/arts/')).map((call) => call.url),
+    ['https://api.litres.ru/foundation/api/arts/4711/files/grouped']);
+});
+
+test('a throwing readSleepDevice does not stop the direct download', async () => {
+  const h = harness({ sleepDeviceThrows: true });
+  const result = await h.litres.download(BOOK, { credentials: CREDS });
+  assert.equal(result.ok, true);
+  assert.equal(result.via, 'litres');
+  assert.ok(result.path.startsWith('/books/ybx/'), result.path);
 });
 
 test('without fetchToSd nothing is requested from LitRes', async () => {
@@ -341,7 +478,7 @@ test('the fallback refuses a template it cannot fill or a host it does not own',
   for (const [label, url, reason] of cases) {
     const h = harness();
     const result = await h.litres.server(BOOK, {
-      token: 'cp_test', device: { download: { ...DEVICE.download, url } },
+      token: ACCESS, device: { download: { ...DEVICE.download, url } },
     });
     assert.equal(result.ok, false, label);
     assert.equal(result.reason, reason, label);
@@ -351,7 +488,7 @@ test('the fallback refuses a template it cannot fill or a host it does not own',
   assert.equal((await noKey.litres.server(BOOK, { device: DEVICE, token: '' })).reason,
     'нет ключа плагина');
   const noTemplate = harness();
-  assert.equal((await noTemplate.litres.server(BOOK, { device: {}, token: 'cp_test' })).reason,
+  assert.equal((await noTemplate.litres.server(BOOK, { device: {}, token: ACCESS })).reason,
     'нет адреса YBX');
 });
 
@@ -370,6 +507,20 @@ test('download names stay inside the reader folder and carry no credential', () 
   assert.equal(h.litres.path('/books/ybx', { id: 'litres--7' }, 'fb3'), '/books/ybx/litres--7.fb3');
 });
 
+test('trailing dots and spaces never stack onto the extension', () => {
+  const h = harness();
+  assert.equal(h.litres.path('/books/ybx', { id: 'litres--4711', title: 'Война.' }, 'epub'),
+    '/books/ybx/litres--4711 - Война.epub');
+  assert.equal(h.litres.path('/books/ybx', { id: 'litres--4711', title: 'Война... ' }, 'epub'),
+    '/books/ybx/litres--4711 - Война.epub');
+  assert.equal(h.litres.path('/books/ybx', { id: 'litres--4711', title: 'Война   ' }, 'fb3'),
+    '/books/ybx/litres--4711 - Война.fb3');
+  // A title cut at the length limit must not leave a trailing dot either.
+  const cut = h.litres.path('/books/ybx', { id: 'litres--9', title: 'A'.repeat(79) + '.' }, 'epub');
+  assert.ok(cut.endsWith('A'.repeat(79) + '.epub'), cut);
+  assert.doesNotMatch(cut, /\.\./, cut);
+});
+
 test('only litres-- records with a numeric art id take the direct path', async () => {
   const h = harness();
   assert.equal(h.litres.art('litres--4711'), '4711');
@@ -379,12 +530,13 @@ test('only litres-- records with a numeric art id take the direct path', async (
   assert.equal(h.litres.art('wb--8832'), null);
   assert.equal(h.litres.art(undefined), null);
   assert.equal(h.litres.isLitresUrl('https://www.litres.ru/x'), true);
+  assert.equal(h.litres.isLitresUrl('https://catalit.litres.ru/x'), true);
   assert.equal(h.litres.isLitresUrl('http://www.litres.ru/x'), false);
   assert.equal(h.litres.isLitresUrl('https://litres.ru/x'), false);
   for (const id of ['4711', 'wb--8832', '']) {
     const other = harness();
     const result = await other.litres.direct({ id, title: '书' }, { destDir: '/books/ybx',
-      credentials: CREDS });
+      token: ACCESS });
     assert.equal(result.reason, 'запись не из ЛитРес', id);
     assert.deepEqual(other.calls, []);
   }
@@ -394,9 +546,11 @@ test('the shelf comes from the record context, and an unknown shelf tries both',
   const h = harness();
   assert.equal(h.litres.shelf({ subscription: true }), true);
   assert.equal(h.litres.shelf({ subscription: false }), false);
-  assert.equal(h.litres.shelf({ description: 'ЛитРес · По подписке' }), true);
-  assert.equal(h.litres.shelf({ source: 'ЛитРес — Купленные' }), false);
-  assert.equal(h.litres.shelf({ shelf: 'litres-subscription' }), null);
+  assert.equal(h.litres.shelf({ list_title: 'ЛитРес — Подписка' }), true);
+  assert.equal(h.litres.shelf({ list_title: 'ЛитРес — Купленные' }), false);
+  assert.equal(h.litres.shelf({ description: 'По подписке' }), true);
+  assert.equal(h.litres.shelf({ source: 'Купленные' }), false);
+  assert.equal(h.litres.shelf({ provider: 'litres' }), null);
   assert.equal(h.litres.shelf({ title: 'Темная башня' }), null);
   assert.equal(h.litres.shelf(null), null);
 });
@@ -423,13 +577,19 @@ test('the registered job answers with a small shape and no credential', async ()
   assert.ok(JSON.stringify(failed).length < 192);
 });
 
-test('the module ships without console logging and leaves device.json alone', () => {
+test('the module ships no console logging, uses Bearer on the session route, and writes the sidecar', () => {
   const litres = slice('  // ── Прямая загрузка ЛитРес', '  // ── Экран сна: слот');
   assert.doesNotMatch(litres, /console\./);
   assert.match(litres, /deviceApi\.fetchToSd\(url, path, \{ Cookie: 'SID=' \+ session\.sid \}\)/);
   assert.match(litres, /deviceApi\.relay\('GET', url, headers, ''\)/);
-  // Сессия живёт в памяти одного вызова: ни config.json, ни файл на SD её не видят.
-  assert.doesNotMatch(litres, /writeJson|writeFile|config\.json|TOKEN_PATH|pluginFile/);
+  // Сессия берётся ключом плагина cp_ по Bearer, а не парой device id/ключ.
+  assert.ok(litres.includes("'Bearer ' + tokenKey"), 'session must use Bearer auth');
+  assert.ok(litres.includes('/api/v1/crosspoint/litres/session'), 'must use the crosspoint session route');
+  assert.doesNotMatch(litres, /device_id|device_key|connectors\/litres\/session/);
+  // Sidecar пишется в {dest}.meta.json; сама сессия живёт в памяти одного вызова:
+  // ни config.json, ни token.json, ни файл плагина её не видят.
+  assert.ok(litres.includes('writeLitresSidecar') && litres.includes("api.writeFile(dest + '.meta.json'"));
+  assert.doesNotMatch(litres, /writeJson|config\.json|TOKEN_PATH|pluginFile/);
   assert.equal(JSON.parse(readFileSync('ybx.crosspoint-plugin/device.json', 'utf8'))
     .download.url, 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.2');
 });

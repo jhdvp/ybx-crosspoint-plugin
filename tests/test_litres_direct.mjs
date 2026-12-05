@@ -436,6 +436,17 @@ test('the server fallback rejects a zero-byte or truncated write as failure', as
   assert.equal(good.bytes, 4096);
 });
 
+test('the direct path accepts a complete 2xx write without a byte count', async () => {
+  for (const size of [{}, { bytes: undefined }, { bytes: null }]) {
+    const h = harness({ responses: { catalit: { status: 200, complete: true, ...size } } });
+    const result = await h.litres.download(BOOK, { device: DEVICE, credentials: CREDS });
+    assert.equal(result.ok, true);
+    assert.equal(result.via, 'litres');
+    assert.equal(result.bytes, undefined);
+    assert.equal(h.writes.length, 1);
+  }
+});
+
 test('the server fallback accepts a complete 2xx write without a byte count', async () => {
   for (const size of [{}, { bytes: undefined }, { bytes: null }]) {
     const h = harness({ responses: { server: { status: 200, complete: true, ...size } } });
@@ -443,6 +454,8 @@ test('the server fallback accepts a complete 2xx write without a byte count', as
     assert.equal(result.ok, true);
     assert.equal(result.bytes, size.bytes);
   }
+  const zeroStr = harness({ responses: { server: { status: 200, bytes: '0', complete: true } } });
+  assert.equal((await zeroStr.litres.server(BOOK, { token: ACCESS, device: DEVICE })).ok, false);
 });
 
 test('the LitRes panel distinguishes an empty shelf from HTTP and network errors', async () => {

@@ -1297,10 +1297,13 @@ CrossPoint.registerPlugin(async (container, api) => {
     // fetchToSd сам снимает заголовок, когда редирект уходит на другой хост,
     // поэтому ключ сессии не уезжает третьему узлу. Обрезанный или пустой
     // ответ — тоже неудача, и второй полки он не имеет: сервер.
-    const bytes = Number(result && result.bytes || 0);
+    const hasBytes = result && result.bytes !== undefined && result.bytes !== null;
+    const bytes = hasBytes ? Number(result.bytes) : undefined;
     if (result && !result.error && typeof result.status === 'number'
+        && Number.isFinite(result.status)
         && result.status >= 200 && result.status < 300
-        && result.complete !== false && bytes > 0) {
+        && result.complete !== false
+        && (!hasBytes || (Number.isFinite(bytes) && bytes > 0))) {
       await writeLitresSidecar(path, record);
       return { ok: true, path, format: picked.format, bytes, subscription };
     }
@@ -1345,7 +1348,8 @@ CrossPoint.registerPlugin(async (container, api) => {
         + ((result && result.status) || 'нет ответа') };
     }
     // Некоторые версии прошивки не сообщают число записанных байтов.
-    if (result.complete === false || result.bytes === 0) {
+    const hasBytes = result.bytes !== undefined && result.bytes !== null;
+    if (result.complete === false || (hasBytes && !(Number(result.bytes) > 0))) {
       return { ok: false, reason: 'сервер вернул пустой файл' };
     }
     return { ok: true, path, format: 'epub', bytes: result.bytes };

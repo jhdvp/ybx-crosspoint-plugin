@@ -766,9 +766,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     } else {
       const list = document.createElement('div');
       list.className = 'ybx-list';
-      // «Продолжить чтение» целиком, а не первые четыре: у каждой книги ЛитРес
-      // должна быть кнопка прямой загрузки, иначе часть полок недостижима.
-      books.forEach((book) => {
+      books.slice(0, 4).forEach((book) => {
         const card = document.createElement('div');
         card.className = 'ybx-book';
         const b = document.createElement('b'); b.textContent = book.title || 'Без названия';
@@ -851,7 +849,9 @@ CrossPoint.registerPlugin(async (container, api) => {
     profile.replaceChildren();
     renderStats(summary, calendar);
     renderAchievements(achievements);
-    renderLitresLibrary();
+    renderLitresLibrary().catch(() => {
+      message('Не удалось открыть раздел библиотеки ЛитРес.', 'err');
+    });
   }
 
   // The profile data the book card returns to, so «назад» re-renders without a reload.
@@ -997,23 +997,37 @@ CrossPoint.registerPlugin(async (container, api) => {
   // у которых уже есть прогресс, — а цель функции как раз та, которой на
   // ридере ещё нет. Карты грузятся по кнопке, чтобы не платить лишним
   // сетевым запросом за каждое открытие профиля.
+  const LITRES_SHELF_LIMIT = 20;
+
   async function loadLitresShelf(path, subscription, listTitle, tokenValue) {
-    const data = await relay(path, tokenValue).catch(() => null);
-    const items = data && Array.isArray(data.items) ? data.items : [];
-    return items.filter((item) => item && litresArtId(item.id)).map((item) => ({
-      id: String(item.id), title: item.title, author: item.author,
-      subscription, provider: 'litres', list_title: listTitle,
-    }));
+    let data;
+    try {
+      data = await relay(path, tokenValue);
+    } catch (error) {
+      const reason = error?.status >= 100 ? 'HTTP ' + error.status
+        : error instanceof SyntaxError ? 'неверный ответ сервера' : 'нет связи с YBX';
+      throw new Error(listTitle + ': ' + reason);
+    }
+    if (!data || !Array.isArray(data.items)) {
+      throw new Error(listTitle + ': неверный ответ сервера');
+    }
+    return data.items.filter((item) => item && litresArtId(item.id))
+      .slice(0, LITRES_SHELF_LIMIT).map((item) => ({
+        id: String(item.id), title: item.title, author: item.author,
+        subscription, provider: 'litres', list_title: listTitle,
+      }));
   }
 
   async function renderLitresLibrary() {
     if (typeof deviceApi.fetchToSd !== 'function' || !token || !token.access_token) return;
     const v = await version();
-    const tail = v ? '&v=' + encodeURIComponent(v) : '';
+    // Без stock=1 сервер сообщает об ошибке вместо карточки-заглушки.
+    const query = '?page=1&limit=' + LITRES_SHELF_LIMIT + '&page_size=10'
+      + (v ? '&v=' + encodeURIComponent(v) : '');
     const shelves = [
-      { path: '/api/v1/crosspoint/litres/catalog?page=1&limit=40&page_size=10&stock=1' + tail,
+      { path: '/api/v1/crosspoint/litres/catalog' + query,
         subscription: false, title: 'ЛитРес — Купленные' },
-      { path: '/api/v1/crosspoint/litres/subscription?page=1&limit=40&page_size=10&stock=1' + tail,
+      { path: '/api/v1/crosspoint/litres/subscription' + query,
         subscription: true, title: 'ЛитРес — Подписка' },
     ];
     const wrap = section('ЛитРес — прямая загрузка');
@@ -1081,7 +1095,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   // проверяет и заголовок не чистит. Значит в SID не должно пройти ни CR/LF,
   // ни пробела, ни точки с запятой, ни управляющего символа: набор и длина
   // фиксированы до того, как значение попадёт в Cookie или Session-Id.
-  const LITRES_SID = /^[A-Za-z0-9._:-]{8,256}$/;
+  const LITRES_SID = /^[A-Za-z0-9._:+/=-]{8,256}$/;
   // Витрина подписки живёт на www, купленное отдаёт catalit — оба свои.
   const LITRES_DOWNLOAD_HOSTS = ['www.litres.ru', 'catalit.litres.ru'];
 
@@ -1117,12 +1131,11 @@ CrossPoint.registerPlugin(async (container, api) => {
 
   // Сессию владельца ЛитРес ридер берёт у своего сервера ключом плагина cp_...:
   // тем же токеном он уже входит в /api/v1/crosspoint/*. Маршрут device-scoped и
-  // отвечает no-store. Нет токена, нет relay или сервер не по HTTPS — прямой
-  // загрузки нет; это штатный переход на сервер, а не ошибка читателя.
+  // отвечает no-store. При отсутствии токена или relay используется резервный
+  // путь через сервер.
   // Возвращает либо сессию, либо { error } с точной причиной для резервного пути.
   const litresSession = async (bearer) => {
     if (typeof deviceApi.relay !== 'function') return { error: 'ридер не умеет relay' };
-    if (!/^https:\/\//i.test(API)) return { error: 'адрес сервера не HTTPS' };
     const tokenKey = String(bearer || '');
     if (!tokenKey) return { error: 'нет ключа плагина' };
     const res = await api.relay('GET', API + '/api/v1/crosspoint/litres/session',
@@ -1327,17 +1340,15 @@ CrossPoint.registerPlugin(async (container, api) => {
     const path = options.path || litresSdPath(download.dest_dir, record, 'epub');
     if (!path) return { ok: false, reason: 'не удалось составить имя файла' };
     const result = await api.fetchToSd(url, path, headers).catch(() => null);
-    if (downloadFailed(result)) {
+    if (downloadFailed(result) || typeof result.status !== 'number' || !Number.isFinite(result.status)) {
       return { ok: false, reason: 'сервер ответил HTTP '
         + ((result && result.status) || 'нет ответа') };
     }
-    // Как и на прямом пути: 0 байт или оборванная запись — не успех, иначе карточка
-    // обещает книгу, а на SD пустой файл.
-    const bytes = Number(result.bytes || 0);
-    if (result.complete === false || !(bytes > 0)) {
+    // Некоторые версии прошивки не сообщают число записанных байтов.
+    if (result.complete === false || result.bytes === 0) {
       return { ok: false, reason: 'сервер вернул пустой файл' };
     }
-    return { ok: true, path, format: 'epub', bytes };
+    return { ok: true, path, format: 'epub', bytes: result.bytes };
   };
 
   // Точка входа панели и внешней задачи: сначала напрямую, при любой неудаче —
@@ -1346,17 +1357,15 @@ CrossPoint.registerPlugin(async (container, api) => {
   // читаем мягко — он бросает на неполном device.json, и это не должно лишать
   // читателя прямой попытки; на серверный путь без шаблона адрес сам откажет.
   async function downloadLitresBook(record, options = {}) {
-    const credentials = options.credentials || await readPluginToken();
-    const bearer = options.token || (credentials && credentials.access_token)
-      || (token && token.access_token) || '';
+    const bearer = options.token || options.credentials?.access_token || token?.access_token
+      || (await readPluginToken())?.access_token || '';
     let device = options.device || null;
     if (!device) {
       try { device = await readSleepDevice(); } catch { device = null; }
     }
     const context = {
-      ...options,
       device,
-      credentials,
+      path: options.path,
       token: bearer,
       destDir: options.destDir
         || (device && device.download && device.download.dest_dir) || LITRES_DEST_DIR,

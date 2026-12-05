@@ -24,6 +24,8 @@ const code = slice('  const API = ', '  // Transport preferences')
   + slice('  const deviceApi = api;', '  const UPDATE_URL')
   + slice('  const downloadFailed = (result) =>', '  // Same-origin листинг')
   + slice('  const DEVICE_HOST_PAIRS = [', '  function rewriteDeviceHosts')
+  + slice('  const relay = async (path, auth)', '  const number =')
+  + slice('  const litresDownloadButton =', '  // ── Прямая загрузка ЛитРес')
   + slice('  // ── Прямая загрузка ЛитРес', '  // ── Экран сна: слот')
   + `
 globalThis.exposed = {
@@ -31,6 +33,7 @@ globalThis.exposed = {
   url: litresDownloadUrl, path: litresSdPath, direct: litresDirectDownload,
   server: ybxServerDownload, art: litresArtId, shelf: litresShelfHint,
   isLitresUrl, sidecar: writeLitresSidecar, download: downloadLitresBook,
+  loadShelf: loadLitresShelf, renderLibrary: renderLitresLibrary,
   choose: mirrorRequest.choice,
 };`;
 
@@ -72,11 +75,25 @@ const groupedFiles = JSON.stringify({ payload: { data: [
   ] },
 ] } });
 
+function element() {
+  return {
+    children: [], style: {}, hidden: false, disabled: false,
+    appendChild(child) { this.children.push(child); },
+    append(...children) { this.children.push(...children); },
+    replaceChildren() { this.children.length = 0; },
+  };
+}
+
 function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDeviceThrows = false,
   pluginToken = CREDS } = {}) {
   const calls = [];
   const actions = {};
+  const profile = element();
+  const messages = [];
+  let tokenReads = 0;
   const answer = (url) => {
+    if (url.includes('/litres/catalog?')) return responses.catalog ?? { status: 200, body: '{"items":[]}' };
+    if (url.includes('/litres/subscription?')) return responses.subscription ?? { status: 200, body: '{"items":[]}' };
     if (url.includes(SESSION_PATH)) return responses.session ?? { status: 200, body: sessionBody() };
     if (url.includes('/files/grouped')) return responses.grouped ?? { status: 200, body: groupedFiles };
     if (url.includes('/arts/')) return responses.files ?? { status: 200, body: purchasedFiles };
@@ -103,14 +120,20 @@ function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDevic
   }
   const context = vm.createContext({
     api: deviceApi, actions, URL, Map, Set, Date, JSON, Error, Object, Array, String, Number, RegExp,
-    Boolean, Math, Promise,
+    Boolean, Math, Promise, profile, section: element,
+    document: { createElement: element },
+    message: (...args) => messages.push(args),
+    version: async () => '1.7.2',
     btoa: globalThis.btoa, TextEncoder: globalThis.TextEncoder,
     token: pluginToken ? { access_token: pluginToken.access_token } : null,
     readSleepDevice: async () => {
       if (sleepDeviceThrows) throw new Error('не удалось прочитать device.json ридера');
       return responses.device ?? DEVICE;
     },
-    readPluginToken: async () => pluginToken,
+    readPluginToken: async () => {
+      tokenReads += 1;
+      return pluginToken;
+    },
   });
   vm.runInContext(code, context);
   context.exposed.choose(choose);
@@ -119,7 +142,8 @@ function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDevic
   };
   // Evaluated on read: the calls arrive while the test runs, not while it is set up.
   const net = () => calls.filter((call) => call.kind !== 'write');
-  return { calls, actions, hostOf,
+  return { calls, actions, hostOf, profile, messages,
+    get tokenReads() { return tokenReads; },
     get net() { return net(); },
     get writes() { return calls.filter((call) => call.kind === 'write'); },
     byHost: (host) => net().filter((call) => hostOf(call) === host),
@@ -191,7 +215,7 @@ test('every session refusal is named, not collapsed into one string', async () =
 
 test('a sid that could break the header never reaches a LitRes request', async () => {
   const hostile = ['ab', 'has space here', 'crlf\r\nvalue', 'newline\nvalue',
-    'semicolon;value', 'tab\there', 'a'.repeat(257)];
+    'semicolon;value', 'tab\there', 'trailing-newline\n', 'control\u0000value', 'a'.repeat(257)];
   for (const sid of hostile) {
     const h = harness({ responses: { session: { status: 200, body: sessionBody({ sid }) } } });
     const declined = await h.litres.session(ACCESS);
@@ -203,7 +227,7 @@ test('a sid that could break the header never reaches a LitRes request', async (
     assert.equal(h.byHost('api.litres.ru').length, 0, JSON.stringify(sid));
   }
   // A safe sid of the allowed charset and length passes.
-  const good = 'AbCd_Ef.12:345-678';
+  const good = 'AbCd_Ef.12:345-678+/=';
   const h = harness({ responses: { session: { status: 200, body: sessionBody({ sid: good }) } } });
   assert.equal((await h.litres.session(ACCESS)).sid, good);
 });
@@ -410,6 +434,78 @@ test('the server fallback rejects a zero-byte or truncated write as failure', as
   const good = await ok.litres.server(BOOK, { token: ACCESS, device: DEVICE });
   assert.equal(good.ok, true);
   assert.equal(good.bytes, 4096);
+});
+
+test('the server fallback accepts a complete 2xx write without a byte count', async () => {
+  for (const size of [{}, { bytes: undefined }, { bytes: null }]) {
+    const h = harness({ responses: { server: { status: 200, complete: true, ...size } } });
+    const result = await h.litres.server(BOOK, { token: ACCESS, device: DEVICE });
+    assert.equal(result.ok, true);
+    assert.equal(result.bytes, size.bytes);
+  }
+});
+
+test('the LitRes panel distinguishes an empty shelf from HTTP and network errors', async () => {
+  const empty = harness();
+  await empty.litres.renderLibrary();
+  const [, load, holder] = empty.profile.children[0].children;
+  assert.equal(empty.calls.length, 0);
+  await load.onclick();
+  assert.equal(holder.children[0].textContent, 'Нет книг ЛитРес в аккаунте.');
+  assert.equal(holder.hidden, false);
+  assert.equal(load.hidden, true);
+
+  for (const [catalog, reason] of [
+    [{ status: 401, body: '{}' }, 'HTTP 401'],
+    [{ status: 404, body: '{}' }, 'HTTP 404'],
+    [new Error('relay failed'), 'нет связи с YBX'],
+    [{ status: 200, body: '{}' }, 'неверный ответ сервера'],
+  ]) {
+    const h = harness({ responses: { catalog } });
+    await h.litres.renderLibrary();
+    const [, retry, results] = h.profile.children[0].children;
+    await retry.onclick();
+    assert.deepEqual(h.messages.at(-1), [
+      'Не удалось загрузить библиотеку ЛитРес: ЛитРес — Купленные: ' + reason, 'err',
+    ]);
+    assert.equal(results.children.length, 0);
+    assert.equal(results.hidden, true);
+    assert.equal(retry.disabled, false);
+    assert.equal(retry.textContent, 'Показать мои книги ЛитРес');
+  }
+});
+
+test('the LitRes panel caps both shelves and downloads a subscription card', async () => {
+  const shelf = (start) => ({ status: 200, body: JSON.stringify({ items: [
+    { id: 'ybx-connect-litres' },
+    ...Array.from({ length: 25 }, (_, index) => ({
+      id: 'litres--' + (start + index), title: 'Книга ' + (start + index),
+    })),
+  ] }) });
+  const h = harness({ responses: { catalog: shelf(100), subscription: shelf(200) } });
+  const list = await h.litres.loadShelf('/api/v1/crosspoint/litres/subscription?page=1',
+    true, 'ЛитРес — Подписка', ACCESS);
+  assert.equal(list.length, 20);
+  assert.equal(list[0].id, 'litres--200');
+  assert.equal(list[0].subscription, true);
+
+  await h.litres.renderLibrary();
+  const [, load, holder] = h.profile.children[0].children;
+  await load.onclick();
+  assert.equal(holder.children.length, 40);
+  assert.equal(holder.children[0].children[0].textContent, 'Книга 100');
+  assert.equal(holder.children[39].children[0].textContent, 'Книга 219');
+
+  const button = holder.children[20].children[2].children[0];
+  const caption = button.textContent;
+  const download = button.onclick();
+  assert.equal(button.disabled, true);
+  await download;
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, caption);
+  assert.equal(h.messages.at(-1)[1], 'ok');
+  assert.ok(h.calls.some(({ url }) => url.endsWith('/arts/200/files/grouped')));
+  assert.equal(h.tokenReads, 0);
 });
 
 test('one shelf answer is enough: no second file is fetched after a refusal', async () => {

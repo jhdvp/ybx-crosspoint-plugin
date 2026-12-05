@@ -8,7 +8,8 @@ const stock = read('device.json');
 const browse = stock.browse;
 const expected = [
   'Все книги', 'Читаю', 'Хочу прочитать', 'Прочитано', 'Загруженные',
-  'Яндекс Книги', 'WB Книги', 'ЛитРес', 'Все книги · по названию', 'Все книги · по добавлению', 'Все книги · по автору', 'Все книги · по прогрессу',
+  'Яндекс Книги', 'WB Книги', 'ЛитРес — Купленные', 'ЛитРес — Подписка',
+   'Все книги · по названию', 'Все книги · по добавлению', 'Все книги · по автору', 'Все книги · по прогрессу',
 ];
 
 function requestUrl(template, page = 1) {
@@ -17,8 +18,8 @@ function requestUrl(template, page = 1) {
     .replaceAll('{query}', encodeURIComponent('test')));
 }
 
-test('Stock 1.7.1 exposes shelves and both direct sort choices without Native lists_url', () => {
-  assert.equal(manifest.version, '1.7.1');
+test('Stock 1.7.2 exposes shelves and both direct sort choices without Native lists_url', () => {
+  assert.equal(manifest.version, '1.7.2');
   assert.equal(manifest.mount, 'settings');
   assert.deepEqual(manifest.compatibility.firmware_family, ['crosspoint']);
   assert.equal(manifest.compatibility.plugin_api_min, 1);
@@ -27,8 +28,8 @@ test('Stock 1.7.1 exposes shelves and both direct sort choices without Native li
   assert.equal(browse.items, 'items');
   assert.equal(browse.lists_url, undefined);
   assert.deepEqual(browse.lists.map(({ title }) => title), expected);
-  assert.equal(requestUrl(browse.lists[8].url).searchParams.get('sort'), 'title');
-  assert.equal(requestUrl(browse.lists[9].url).searchParams.get('sort'), 'added');
+  assert.equal(requestUrl(browse.lists[9].url).searchParams.get('sort'), 'title');
+  assert.equal(requestUrl(browse.lists[10].url).searchParams.get('sort'), 'added');
   assert.equal(browse.page_size, 10);
 });
 
@@ -43,14 +44,14 @@ test('Every Stock section paginates with the firmware lookahead, not Native fold
     assert.equal(second.searchParams.get('page'), '2', list.title);
     // Official CrossPoint PluginCatalogActivity.cpp substitutes pageSize+1.
     // Older lookahead builds send limit=11; CrossPoint 2.0.0 sends limit=10.
-    // 1.7.1 declares page_size=10 so the server steps by ten in both cases.
+    // 1.7.2 declares page_size=10 so the server steps by ten in both cases.
     assert.equal(first.searchParams.get('limit'), '11', list.title);
     assert.equal(second.searchParams.get('limit'), '11', list.title);
     assert.equal(first.searchParams.get('page_size'), '10', list.title);
     assert.equal(second.searchParams.get('page_size'), '10', list.title);
     assert.ok(list.url.includes('page_size=10'), list.title);
     assert.ok(list.url.includes('{limit}'), list.title);
-    assert.equal(first.searchParams.get('v'), '1.7.1', list.title);
+    assert.equal(first.searchParams.get('v'), '1.7.2', list.title);
     assert.equal(list.folder_url, undefined, list.title);
   }
   assert.equal(browse.fields.title, 'title');
@@ -73,6 +74,8 @@ test('Mixed all-books and provider catalogs use the proper Stock-compatible rout
   assert.equal(urls[6].searchParams.get('stock'), '1');
   assert.equal(urls[7].pathname, '/api/v1/crosspoint/litres/catalog');
   assert.equal(urls[7].searchParams.get('stock'), '1');
+  assert.equal(urls[8].pathname, '/api/v1/crosspoint/litres/subscription');
+  assert.equal(urls[8].searchParams.get('stock'), '1');
   const search = requestUrl(browse.search.url);
   assert.equal(search.searchParams.get('q'), 'test');
   assert.equal(search.searchParams.get('kind'), 'all');

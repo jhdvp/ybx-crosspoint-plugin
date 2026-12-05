@@ -46,19 +46,25 @@ function sorter({ sort = { mode: 'default' }, writeFails = false } = {}) {
 
 const shelves = (device) => [device.browse.url, ...device.browse.lists.filter((entry) => !entry.id).map((entry) => entry.url)];
 
-test('title and added reach the root browse and every shelf of the shipped catalog', () => {
+const shelfSort = (url, mode) => {
+  const { pathname, searchParams } = new URL(url);
+  assert.equal(searchParams.get('sort'),
+    pathname.endsWith('/litres/subscription') ? null : mode, url);
+};
+
+test('preferences sort the root browse and supported shelves of the shipped catalog', () => {
   for (const mode of ['title', 'added', 'author', 'progress']) {
     const { ctx } = sorter();
     const device = JSON.parse(JSON.stringify(shipped));
     assert.equal(ctx.rewrite(device, mode), true);
     for (const url of shelves(device)) {
-      assert.match(url, new RegExp('&sort=' + mode + '$'), url);
+      shelfSort(url, mode);
       assert.ok(url.includes('page={page}') && url.includes('limit={limit}'), url);
-      assert.ok(url.includes('page_size=10') && url.includes('v=1.7.1'), url);
+      assert.ok(url.includes('page_size=10') && url.includes('v=1.7.2'), url);
     }
     // The two shelves that ship with a fixed order keep advertising it.
-    assert.match(device.browse.lists[8].url, /&sort=title$/);
-    assert.match(device.browse.lists[9].url, /&sort=added$/);
+    assert.match(device.browse.lists[9].url, /&sort=title$/);
+    assert.match(device.browse.lists[10].url, /&sort=added$/);
     // Only the size of a working file matters here, but the firmware refuses
     // a manifest over 8 KiB, so the rewrite must stay small.
     assert.ok(JSON.stringify(device, null, 2).length + 1 <= 8 * 1024);
@@ -150,7 +156,7 @@ test('the chosen server mirror and the chosen order survive each other', () => {
   for (const [target, host] of Object.entries(mirrors)) {
     const moved = forHosts(target);
     assert.ok(shelves(moved).every((url) => url.startsWith(`https://${host}.ybx.app/`)));
-    assert.ok(shelves(moved).every((url) => url.endsWith('&sort=title')));
+    for (const url of shelves(moved)) shelfSort(url, 'title');
     // Applying the order again after the host rewrite stays a no-op.
     assert.equal(ctx.rewrite(moved, 'title'), false);
   }
@@ -270,7 +276,8 @@ test('the shipped payload still ships the plain default order', () => {
   assert.match(shipped.browse.url, /&sort=opds$/);
   assert.doesNotMatch(shipped.browse.search.url, /[?&]sort=/);
   for (const entry of shipped.browse.lists) {
-    const expected = entry.id ? entry.id.slice(7) : 'opds';
+    const expected = entry.title === 'ЛитРес — Подписка' ? null
+      : entry.id ? entry.id.slice(7) : 'opds';
     assert.equal(new URL(entry.url).searchParams.get('sort'), expected);
   }
 });

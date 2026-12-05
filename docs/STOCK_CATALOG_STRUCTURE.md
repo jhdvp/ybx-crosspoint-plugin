@@ -54,7 +54,18 @@ CrossPoint → Plugins → YBX
 - `GET /api/v1/crosspoint/books/{id}/download` — прежний scoped EPUB
   download; в карточке нет новой необходимости в TLS возможностей Native.
 - `POST /api/v1/crosspoint/auth/device` и `/auth/token` — прежний QR,
-  путь токена `token.json` сохраняется, доступ к магазинам только на сервере.
+  путь токена `token.json` сохраняется.
+
+## Исключение для прямого скачивания с ЛитРес
+
+В панели YBX ридер получает сессию владельца аккаунта по HTTPS через
+`GET /api/v1/crosspoint/litres/session` с Bearer-токеном плагина.
+Ридер отправляет SID только в HTTP-заголовках (`Cookie` или `Session-Id`)
+и только по HTTPS на разрешённые хосты ЛитРес
+(`api.litres.ru`, `catalit.litres.ru`, `www.litres.ru`). SID хранится в памяти
+на время попытки и не включается в URL или файлы на SD.
+При сбое ридер использует прежний HTTPS-адрес скачивания YBX.
+Штатная кнопка Fetch в каталоге по-прежнему скачивает через YBX.
 
 ## Acceptance/rollout gates
 

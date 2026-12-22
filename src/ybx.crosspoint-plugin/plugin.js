@@ -2465,7 +2465,12 @@ CrossPoint.registerPlugin(async (container, api) => {
     // status in both places; announce only the one next to the buttons.
     const overview = section('Версия плагина YBX');
     const installedLabel = document.createElement('p');
-    installedLabel.textContent = 'Установленная версия неизвестна.';
+    const installedNearActions = document.createElement('p');
+    const showInstalled = value => {
+      const label = value ? 'Установлена версия ' + value + '.' : 'Установленная версия неизвестна.';
+      installedLabel.textContent = installedNearActions.textContent = label;
+    };
+    showInstalled(null);
     const summary = document.createElement('p');
     overview.append(installedLabel, summary);
     updatesTop.appendChild(overview);
@@ -2518,7 +2523,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       try {
         const installed = await bounded(version());
         const known = validVersion(installed);
-        installedLabel.textContent = known ? 'Установлена версия ' + installed + '.' : 'Установленная версия неизвестна.';
+        showInstalled(known ? installed : null);
         if (typeof api.relay !== 'function') {
           message('Эта прошивка не поддерживает проверку из веб-панели. ' + hub);
           return;
@@ -2683,7 +2688,7 @@ CrossPoint.registerPlugin(async (container, api) => {
         // and archive download stay independent of both this queue and login.
         await queueDeviceWrite(() => applyUpdateArchive(archive, latest.version));
         updateButton.hidden = true;
-        installedLabel.textContent = 'Установлена версия ' + latest.version + '.';
+        showInstalled(latest.version);
         message('Обновлено до ' + latest.version + '. Перезагрузите страницу.');
         latest = null;
       } catch (error) {
@@ -2698,7 +2703,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     const actions = document.createElement('div');
     actions.className = 'ybx-actions';
     actions.append(checkButton, updateButton);
-    settings.append(feedback, actions);
+    settings.append(installedNearActions, feedback, actions);
     checkForUpdate();
   }
 

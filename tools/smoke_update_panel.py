@@ -61,6 +61,8 @@ def run():
                 page.wait_for_function("!document.querySelector('[aria-describedby=ybx-update-result]').disabled")
                 rect, button = result.bounding_box(), check.bounding_box()
                 assert expected in result.inner_text()
+                bottom = page.locator('.ybx-section').filter(has=check)
+                assert 'Установлена версия 1.7.3.' in bottom.inner_text()
                 assert page.evaluate('window.scrollY') > height / 2, 'must not jump to top'
                 assert 0 <= rect['y'] and rect['y'] + rect['height'] <= height, (rect, height)
                 assert 0 <= button['y'] < height

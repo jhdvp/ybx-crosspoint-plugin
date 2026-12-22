@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const src = readFileSync('ybx.crosspoint-plugin/plugin.js', 'utf8');
+const src = readFileSync('src/ybx.crosspoint-plugin/plugin.js', 'utf8');
 const a = src.indexOf('    const metadataOptions = [');
 const b = src.indexOf('    const restoreButton = document.createElement', a);
 assert.ok(a > 0 && b > a, 'metadata controls must come from the shipped plugin');

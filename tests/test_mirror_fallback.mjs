@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync('ybx.crosspoint-plugin/plugin.js', 'utf8');
+const source = readFileSync('src/ybx.crosspoint-plugin/plugin.js', 'utf8');
 const helper = source.slice(source.indexOf('  const mirrorRequest ='),
   source.indexOf('  const UPDATE_URL ='));
 function harness(api = {}) {
@@ -128,7 +128,7 @@ test('failed periodic main probe returns to mirror for another five minutes', as
   assert.deepEqual(calls, [url, 'https://emy.ybx.app/api', 'https://emy.ybx.app/api']);
 });
 
-test('Основной pins all three pairs to main hosts and never touches the mirror', async () => {
+test('Россия pins all three pairs to main hosts and never touches the mirror', async () => {
   for (const [main, mirror] of [['my', 'emy'], ['opds', 'eopds'], ['sync', 'esync']]) {
     for (const scheme of ['http', 'https']) {
       const url = `${scheme}://${main}.ybx.app/kosync?x=a%2Fb`;
@@ -218,14 +218,14 @@ test('forced modes still pass through non-YBX, credential-bearing and unparseabl
   }
 });
 
-test('the page offers «Сервер»: По умолчанию / Основной / Чехия / Португалия, persisted on the SD card', () => {
+test('the page offers «Сервер»: Авто / Россия / Чехия / Португалия, persisted on the SD card', () => {
   assert.match(source,
     /const SERVER_PREFERENCE = DIR \+ '\/server-preference\.json';/);
   assert.match(source, /const SERVER_MODES = \['auto', 'main', 'eu', 'pt'\];/);
   assert.match(source,
-    /\[\['auto', 'По умолчанию'\], \['main', 'Основной'\], \['eu', 'Чехия'\], \['pt', 'Португалия'\]\]/);
+    /\[\['auto', 'Авто'\], \['main', 'Россия'\], \['eu', 'Чехия'\], \['pt', 'Португалия'\]\]/);
   assert.match(source,
-    /hint\.textContent = 'По умолчанию — основной сервер; при сбое веб-панели пробует Чехию, затем Португалию\. '/);
+    /hint\.textContent = 'Авто — сначала Россия; при сбое веб-панель пробует Чехию, затем Португалию\. '/);
   assert.match(source,
     /Каталог, книги и события прошивки не переключаются автоматически/);
   assert.match(source, /KOSync остаётся на своём адресе/);
@@ -233,7 +233,7 @@ test('the page offers «Сервер»: По умолчанию / Основно
   assert.match(source,
     /else if \(error\.network\) \{\s*settingsWrap\.replaceChildren\(buildServerSection\(\)\);\s*message\('Нет связи с YBX\./);
   assert.match(source,
-    /message\('Нет связи с YBX\. Проверьте интернет; если основной сервер недоступен, выберите «Чехия» или «Португалия» в разделе «Сервер» и переоткройте плагин\.', 'err'\);/);
+    /message\('Нет связи с YBX\. Проверьте интернет; если сервер в России недоступен, выберите «Чехия» или «Португалия» в разделе «Сервер» и переоткройте плагин\.', 'err'\);/);
   assert.match(source, /title\.textContent = 'Сервер';/);
   // The control lives with the other setting groups and remains available
   // signed out, because a blocked origin breaks the first steps of pairing.
@@ -395,5 +395,27 @@ test('a new sleep handler follows the chosen server and mirrored handlers stay r
     const handler = { download: ctx.handler('1.6.17') };
     ctx.rewrite(handler, ctx.target(`https://${host}.ybx.app/x`));
     assert.match(handler.download.url, new RegExp(`^https://${host}\\.ybx\\.app/`));
+  }
+});
+
+test('reader panel renders country buttons and still saves the old identifiers when clicked', async () => {
+  const selected=[], targets=[];
+  const node = () => ({children:[], dataset:{}, attrs:{}, classList:{toggle(){}},
+    append(...items){this.children.push(...items);}, appendChild(item){this.children.push(item);},
+    setAttribute(key,val){this.attrs[key]=val;}});
+  const dom = {document:{createElement:node},serverChoice:'auto', saveServerChoice:async key=>{selected.push(key);},
+    mirrorRequest:{choice(mode){targets.push(mode);},effectiveTarget(){return 'main';}},
+    rewriteDeviceHostsOnDisk:async()=>false,message(){}};
+  const labels=source.match(/  const SERVER_CHOICE_LABELS = [^;]*;/)[0];
+  const section=source.slice(source.indexOf('  function buildServerSection()'),source.indexOf('  function buildSortSection()'));
+  const buttons=vm.runInNewContext(labels+'\n'+section+'\nbuildServerSection()',dom).children.at(-1).children;
+  assert.deepEqual(Array.from(buttons,b=>[b.textContent,b.dataset.serverMode]),[
+    ['Авто','auto'],['Россия','main'],['Чехия','eu'],['Португалия','pt']]);
+  for (const i of [1,2,3,0]) {
+    const b=buttons[i]; await b.onclick();
+    assert.equal(b.attrs['aria-label'],'Сервер: '+b.textContent);
+    assert.equal(b.attrs['aria-pressed'],'true');
+    assert.equal(selected.at(-1),b.dataset.serverMode);
+    assert.equal(targets.at(-1),b.dataset.serverMode);
   }
 });

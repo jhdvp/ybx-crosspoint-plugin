@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync('ybx.crosspoint-plugin/plugin.js', 'utf8');
+const source = readFileSync('src/ybx.crosspoint-plugin/plugin.js', 'utf8');
 const slice = (begin, end) => {
   const start = source.indexOf(begin), finish = source.indexOf(end, start);
   assert.ok(start >= 0 && finish > start, `missing browser runtime: ${begin}`);

@@ -9,7 +9,10 @@ import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PAYLOAD = ROOT / "ybx.crosspoint-plugin"
+PAYLOAD = ROOT / "src" / "ybx.crosspoint-plugin"
+LEGACY = ROOT / "ybx.crosspoint-plugin"
+RAW = "https://raw.githubusercontent.com/jhdvp/ybx-crosspoint-plugin/"
+LEGACY_COMMIT = "dfddac37e549511b0602e745ec792f393fba68b4"
 SAFE_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\Z")
 SEMVER = re.compile(r"\d+\.\d+\.\d+\Z")
 
@@ -114,13 +117,18 @@ def validate(directory: Path = PAYLOAD, canonical: Path | None = None) -> list[s
     if directory == PAYLOAD:
         index = load(ROOT, "catalog.json", errors)
         entries = index.get("plugins", [])
-        public_base = "https://raw.githubusercontent.com/jhdvp/ybx-crosspoint-plugin/main/ybx.crosspoint-plugin/"
-        if (not isinstance(entries, list) or len(entries) != 1 or
-                entries[0].get("name") != "ybx" or
-                entries[0].get("version") != version or
-                entries[0].get("base") != public_base or
-                entries[0].get("files") != files):
-            errors.append("stock Plugin Hub index must match public main payload")
+        entry = entries[0] if isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict) else {}
+        legacy = load(LEGACY, "manifest.json", errors)
+        if entry.get("version") == "1.7.3":
+            valid_base = entry.get("base") == RAW + LEGACY_COMMIT + "/ybx.crosspoint-plugin/"
+            published_files = legacy.get("files")
+        else:
+            valid_base = (entry.get("version") == version and
+                          re.fullmatch(re.escape(RAW) + r"[0-9a-f]{40}/src/ybx\.crosspoint-plugin/",
+                                       str(entry.get("base", ""))) is not None)
+            published_files = files
+        if entry.get("name") != "ybx" or not valid_base or entry.get("files") != published_files:
+            errors.append("Stock Plugin Hub index must pin the approved payload by full commit ID")
     if canonical is not None:
         other = load(canonical, "manifest.json", errors)
         if other.get("version") != version or other.get("files") != files:

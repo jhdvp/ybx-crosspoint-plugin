@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
-const source=readFileSync('ybx.crosspoint-plugin/plugin.js','utf8');
+const source=readFileSync('src/ybx.crosspoint-plugin/plugin.js','utf8');
 const start=source.indexOf('  const relay = async (path, auth) => {');
 const end=source.indexOf('  const number =',start);
 assert.ok(start>0 && end>start);

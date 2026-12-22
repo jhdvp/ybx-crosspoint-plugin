@@ -2678,7 +2678,10 @@ CrossPoint.registerPlugin(async (container, api) => {
         const res = await fetch('/download?path=' + encodeURIComponent(zipPath));
         if (!res.ok) throw new Error('чтение архива: HTTP ' + res.status);
         const archive = await JSZip.loadAsync(await res.arrayBuffer());
-        await applyUpdateArchive(archive, latest.version);
+        // Serialize the entire SD snapshot, installation and rollback with
+        // startup/settings read-modify-writes to device.json. Metadata checks
+        // and archive download stay independent of both this queue and login.
+        await queueDeviceWrite(() => applyUpdateArchive(archive, latest.version));
         updateButton.hidden = true;
         installedLabel.textContent = 'Установлена версия ' + latest.version + '.';
         message('Обновлено до ' + latest.version + '. Перезагрузите страницу.');

@@ -24,11 +24,13 @@ const checkLabel = 'Проверить обновление', installLabel = 'О
 const endpoint = 'https://ybx.app/crosspoint-plugin/latest.json';
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const result = (status, value = {}) => ({ status, ok: status >= 200 && status < 300, json: async () => value });
-function panel({ profile = 'signed-out', installed = '1.7.3', releases = ['1.7.3'], pending, caps = {} } = {}) {
+function panel({ profile = 'signed-out', installed = '1.7.3', releases = ['1.7.3'], pending, caps = {}, fixtureFetch, win = {} } = {}) {
   const root = new Element('root'), calls = [];
   const button = label => [...root.all()].find(e => e.tag === 'button' && e.textContent === label);
   const document = { head: new Element('head'), getElementById: () => null, createElement: tag => new Element(tag) };
-  const fetch = async url => {
+  const fetch = async (url, options) => {
+    const fixture = await fixtureFetch?.(url, options);
+    if (fixture !== undefined) return fixture;
     if (url === '/fixture/manifest') return result(200, { version: installed });
     if (url === '/api/status') return result(200, {device:'X4'});
     if (url === '/api/settings') return result(200, []);
@@ -55,7 +57,7 @@ function panel({ profile = 'signed-out', installed = '1.7.3', releases = ['1.7.3
   }};
   Object.assign(api, caps);
   let mounted;
-  vm.runInNewContext(js, { document, window:{}, fetch, URL, URLSearchParams, TextEncoder, TextDecoder,
+  vm.runInNewContext(js, { document, window:win, fetch, URL, URLSearchParams, TextEncoder, TextDecoder,
     btoa, atob, Date, setTimeout, clearTimeout, console, CrossPoint: {registerPlugin: cb => { mounted = cb(root, api); }} });
   return { root, mounted, calls, button, text:() => [...root.all()].map(e => e.textContent).join('\n') };
 }
@@ -155,4 +157,91 @@ test('new release → real install click → download failure reported beside co
   assert.equal(writes,0); assert.equal(attempts,1); assert.equal(top.textContent,feedback.textContent);
   assert.match(feedback.textContent,/Не удалось обновить: скачивание: HTTP 503/);
   assert.equal(p.button(checkLabel).disabled,false);
+});
+
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(r => {resolve = r;});
+  return {promise, resolve};
+};
+// A complete synthetic SD + ZIP reader. Snapshot first; delaying a parse must
+// return the old bytes, not the current map. No reader/account/network access.
+function sdFixture({delayRead = false, failFirstWrite = false} = {}) {
+  const files=['manifest.json','device.json','plugin.json','plugin.js','config.json','README.md','icon.png'];
+  const makeRelease = v => new Map(files.map(name => {
+    let content = name+' '+v;
+    if (name === 'manifest.json') content=JSON.stringify({name:'ybx',version:v,files});
+    if (name === 'plugin.json') content=JSON.stringify({id:'ybx',version:v,files});
+    if (name === 'device.json') {
+      const host = v === '1.7.3' ? 'emy.ybx.app' : 'my.ybx.app';
+      content=JSON.stringify({browse:{lists:[{url:'https://'+host+'/catalog?v='+v}]},auth:{type:'device_code'},events:{}});
+    }
+    if (name === 'config.json') content=JSON.stringify({sleep_width:'480',sleep_height:'800',fixture:true});
+    return [name,Buffer.from(content)];
+  }));
+  const sd=makeRelease('1.7.3'), next=makeRelease('1.7.4'), parked=deferred(), resume=deferred(), loaded=deferred();
+  const writes=[];
+  sd.set('token.json',Buffer.from('{"disconnected":true}'));
+  sd.set('server-preference.json',Buffer.from('{"mode":"main"}'));
+  const win = {JSZip:{loadAsync:async () => {loaded.resolve(); return {files:Object.fromEntries(
+    [...next].map(([name, bytes])=>['ybx/'+name,{name:'ybx/'+name,dir:false,async:async () => new Uint8Array(bytes)}]))
+  };}}};
+  const fixtureFetch = async (url) => {
+    if (url === '/fixture/manifest') return result(200, JSON.parse(sd.get('manifest.json')));
+    if (url === '/delete') return result(200);
+    if (!url.startsWith('/download?')) return undefined;
+    const path = new URL(url,'https://reader.invalid').searchParams.get('path'), name=path.split('/').at(-1);
+    const bytes = sd.get(name);
+    if (!bytes) return result(404);
+    // Binary-backup reads should not stall, only the first startup RMW.
+    return {ok:true,status:200,arrayBuffer:async () => Uint8Array.from(bytes).buffer,json:async () => {
+      if (name === 'device.json' && delayRead) {
+        delayRead=false; parked.resolve(); await resume.promise;
+      }
+      return JSON.parse(bytes);
+    }};
+  };
+  const p=panel({releases:['1.7.4','1.7.4'],win,fixtureFetch,caps:{
+    fetchToSd:async () => {sd.set('update.zip',Buffer.from('synthetic')); return {status:200};},
+    writeFile:async (path,data) => {
+      const name=path.split('/').at(-1);writes.push(name);sd.set(name,Buffer.from(data,'base64'));
+      if (failFirstWrite && name === 'plugin.json') {failFirstWrite=false;throw new Error('synthetic partial write');}
+    }
+  }});
+  return {p,sd,writes,parked,resume,loaded,version:()=>JSON.parse(sd.get('manifest.json')).version,
+    catalog:()=>JSON.parse(sd.get('device.json')).browse.lists[0].url};
+}
+test('startup stale device read cannot overwrite a successfully installed release',async () => {
+  const {p, sd, writes, parked,resume,loaded,version,catalog}=sdFixture({delayRead:true});
+  await parked.promise; await settle();
+  assert.equal(p.button(installLabel).hidden,false);
+  const installing=p.button(installLabel).onclick();
+  try {
+    await loaded.promise; await settle();
+    assert.equal(version(),'1.7.3', 'install must wait for old device read + write before its own backup');
+    assert.equal(p.button(checkLabel).disabled,true);
+  } finally {
+    resume.resolve(); await installing; await p.mounted;
+  }
+  assert.equal(version(),'1.7.4'); assert.match(catalog(),/my\.ybx\.app\/catalog\?v=1\.7\.4/);
+  assert.equal(JSON.parse(sd.get('plugin.json')).version,'1.7.4');
+  assert.match(placements(p).feedback.textContent,/Обновлено до 1\.7\.4/);
+  assert.ok(!writes.includes('config.json') && !writes.includes('token.json'));
+  assert.equal(JSON.parse(sd.get('config.json')).fixture,true);
+  await p.button(checkLabel).onclick();
+  assert.match(placements(p).feedback.textContent,/последняя версия \(1\.7\.4\)/);
+  assert.equal(p.button(installLabel).hidden,true);
+});
+test('failed SD write rolls back the exact snapshot; a second explicit click can succeed',async () => {
+  const {p,sd,writes,version,catalog}=sdFixture({failFirstWrite:true});
+  await p.mounted;await settle();
+  const before=new Map(sd);
+  await p.button(installLabel).onclick();
+  assert.match(placements(p).feedback.textContent,/Не удалось обновить:.*старые файлы восстановлены/);
+  assert.equal(version(),'1.7.3');assert.match(catalog(),/v=1\.7\.3/);
+  for (const [name,bytes] of before) assert.deepEqual(sd.get(name),bytes,name);
+  assert.equal(p.button(installLabel).disabled,false);
+  await p.button(installLabel).onclick();
+  assert.equal(version(),'1.7.4');assert.match(catalog(),/v=1\.7\.4/);
+  assert.equal(p.button(installLabel).hidden,true);assert.ok(!writes.includes('token.json'));
 });

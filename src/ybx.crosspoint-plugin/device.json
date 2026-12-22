@@ -1,0 +1,176 @@
+{
+  "title": "YBX",
+  "description": "Яндекс Книги, WB Книги, ЛитРес и загруженные EPUB: объединённая библиотека, поиск и статистика YBX.",
+  "token": {
+    "file": "token.json",
+    "path": "access_token"
+  },
+  "browse": {
+    "format": "json",
+    "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=reading&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=opds",
+    "method": "GET",
+    "headers": {
+      "Authorization": "Bearer {token}"
+    },
+    "page_size": 10,
+    "items": "items",
+    "fields": {
+      "title": "title",
+      "author": "author",
+      "id": "id",
+      "url": "download_url",
+      "description": "description",
+      "detail_author": "author"
+    },
+    "search": {
+      "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=all&q={query}&page={page}&limit={limit}&page_size=10&v=1.7.4"
+    },
+    "lists": [
+      {
+        "title": "Все книги",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=all&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=opds"
+      },
+      {
+        "title": "Читаю",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=reading&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=opds"
+      },
+      {
+        "title": "Хочу прочитать",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=to_read&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=opds"
+      },
+      {
+        "title": "Прочитано",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=done&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=opds"
+      },
+      {
+        "title": "Загруженные",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=uploaded&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=opds"
+      },
+      {
+        "title": "Яндекс Книги",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog?shelf=all&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=opds"
+      },
+      {
+        "title": "WB Книги",
+        "url": "https://my.ybx.app/api/v1/crosspoint/wb/catalog?page={page}&limit={limit}&stock=1&page_size=10&v=1.7.4&sort=opds"
+      },
+      {
+        "title": "ЛитРес — Купленные",
+        "url": "https://my.ybx.app/api/v1/crosspoint/litres/catalog?page={page}&limit={limit}&stock=1&page_size=10&v=1.7.4&sort=opds"
+      },
+      {
+        "title": "ЛитРес — Подписка",
+        "url": "https://my.ybx.app/api/v1/crosspoint/litres/subscription?page={page}&limit={limit}&stock=1&page_size=10&v=1.7.4"
+      },
+      {
+        "id": "all-by-title",
+        "title": "Все книги · по названию",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=all&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=title"
+      },
+      {
+        "id": "all-by-added",
+        "title": "Все книги · по добавлению",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=all&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=added"
+      },
+      {
+        "id": "all-by-author",
+        "title": "Все книги · по автору",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=all&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=author"
+      },
+      {
+        "id": "all-by-progress",
+        "title": "Все книги · по прогрессу",
+        "url": "https://my.ybx.app/api/v1/crosspoint/catalog/all?kind=all&page={page}&limit={limit}&page_size=10&v=1.7.4&sort=progress"
+      }
+    ]
+  },
+  "download": {
+    "url": "https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.4",
+    "method": "GET",
+    "headers": {
+      "Authorization": "Bearer {token}"
+    },
+    "dest_dir": "/books/ybx",
+    "filename": "{id} - {title}.epub",
+    "sidecar": {
+      "path": "{dest}.meta.json",
+      "body": "{\"book_id\":\"{id}\",\"provider\":\"ybx\"}"
+    }
+  },
+  "auth": {
+    "type": "device_code",
+    "request": {
+      "url": "https://my.ybx.app/api/v1/crosspoint/auth/device",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"client_id\":\"crosspoint\"}"
+    },
+    "poll": {
+      "url": "https://my.ybx.app/api/v1/crosspoint/auth/token",
+      "method": "POST",
+      "headers": {
+        "Content-Type": "application/json"
+      },
+      "body": "{\"grant_type\":\"urn:ietf:params:oauth:grant-type:device_code\",\"device_code\":\"{device_code}\"}"
+    },
+    "code_path": "user_code",
+    "verify_url_path": "verification_uri_complete",
+    "device_code_path": "device_code",
+    "interval_path": "interval",
+    "expires_path": "expires_in",
+    "token_path": "access_token",
+    "error_path": "error"
+  },
+  "events": {
+    "reader.open": {
+      "request": {
+        "method": "POST",
+        "url": "https://my.ybx.app/api/v1/crosspoint/events?v=1.7.4",
+        "headers": {
+          "Authorization": "Bearer {token}",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"reader.open\",\"event_id\":\"{event.id}\",\"ts\":{event.ts},\"book_id\":\"{meta.book_id}\"}"
+      }
+    },
+    "reader.exit": {
+      "request": {
+        "method": "POST",
+        "url": "https://my.ybx.app/api/v1/crosspoint/events?v=1.7.4",
+        "headers": {
+          "Authorization": "Bearer {token}",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"reader.exit\",\"event_id\":\"{event.id}\",\"ts\":{event.ts},\"book_id\":\"{meta.book_id}\",\"percent\":{event.percent}}"
+      }
+    },
+    "reader.session": {
+      "request": {
+        "method": "POST",
+        "url": "https://my.ybx.app/api/v1/crosspoint/events?v=1.7.4",
+        "headers": {
+          "Authorization": "Bearer {token}",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"reader.session\",\"event_id\":\"{event.id}\",\"ts\":{event.ts},\"book_id\":\"{meta.book_id}\",\"doc\":\"{event.document}\",\"start\":{event.start_time},\"duration\":{event.duration_seconds},\"progress_bp\":{event.end_progress_bp}}"
+      },
+      "connect": true
+    },
+    "book.downloaded": {
+      "request": {
+        "method": "POST",
+        "url": "https://my.ybx.app/api/v1/crosspoint/events?v=1.7.4",
+        "headers": {
+          "Authorization": "Bearer {token}",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"event\":\"book.downloaded\",\"event_id\":\"{event.id}\",\"ts\":{event.ts}}"
+      }
+    }
+  },
+  "config": {
+    "file": "config.json"
+  }
+}

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const source = readFileSync('ybx.crosspoint-plugin/plugin.js', 'utf8');
+const source = readFileSync('src/ybx.crosspoint-plugin/plugin.js', 'utf8');
 
 function slice(begin, end) {
   const a = source.indexOf(begin);
@@ -699,6 +699,6 @@ test('the module ships no console logging, uses Bearer on the session route, and
   // ни config.json, ни token.json, ни файл плагина её не видят.
   assert.ok(litres.includes('writeLitresSidecar') && litres.includes("api.writeFile(dest + '.meta.json'"));
   assert.doesNotMatch(litres, /writeJson|config\.json|TOKEN_PATH|pluginFile/);
-  assert.equal(JSON.parse(readFileSync('ybx.crosspoint-plugin/device.json', 'utf8'))
-    .download.url, 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.3');
+  assert.equal(JSON.parse(readFileSync('src/ybx.crosspoint-plugin/device.json', 'utf8'))
+    .download.url, 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.4');
 });

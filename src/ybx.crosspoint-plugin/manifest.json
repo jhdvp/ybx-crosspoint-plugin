@@ -1,0 +1,24 @@
+{
+  "name": "ybx",
+  "title": "YBX",
+  "version": "1.7.4",
+  "description": "Яндекс Книги, WB Книги, ЛитРес и загруженные EPUB: объединённая библиотека, поиск и статистика YBX.",
+  "mount": "settings",
+  "author": "YBX",
+  "icon": "icon.png",
+  "compatibility": {
+    "firmware_family": [
+      "crosspoint"
+    ],
+    "plugin_api_min": 1
+  },
+  "files": [
+    "manifest.json",
+    "device.json",
+    "plugin.json",
+    "plugin.js",
+    "config.json",
+    "README.md",
+    "icon.png"
+  ]
+}

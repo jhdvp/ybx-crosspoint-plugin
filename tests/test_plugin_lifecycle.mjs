@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const js = readFileSync('ybx.crosspoint-plugin/plugin.js', 'utf8');
+const js = readFileSync('src/ybx.crosspoint-plugin/plugin.js', 'utf8');
 
 function extract(begin, end) {
   const a = js.indexOf(begin), b = js.indexOf(end, a);

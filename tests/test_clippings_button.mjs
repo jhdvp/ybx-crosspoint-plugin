@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const js = readFileSync('ybx.crosspoint-plugin/plugin.js', 'utf8');
+const js = readFileSync('src/ybx.crosspoint-plugin/plugin.js', 'utf8');
 const first = js.indexOf('    const revokeClippingKey = async () => {');
 const last = js.indexOf('    const syncButton = document.createElement', first);
 assert.ok(first > 0 && last > first, 'read actual button handler');

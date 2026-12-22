@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tools.validate_payload import validate
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE = ROOT / "ybx.crosspoint-plugin"
+SOURCE = ROOT / "src" / "ybx.crosspoint-plugin"
 STAMP = (2026, 11, 4, 0, 0, 0)
 SAFE_FILE = re.compile(r"[A-Za-z0-9_.-]+\Z")
 PROHIBITED = {"token.json", "credentials.json", ".env", "secrets.json"}

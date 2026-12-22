@@ -299,8 +299,10 @@ CrossPoint.registerPlugin(async (container, api) => {
   const status = el('p', 'ybx-status', 'Проверка состояния…');
   status.setAttribute('role', 'status');
 
+  const updatesTop = el('div');
   const profile = el('div');
   const settingsWrap = el('div');
+  const updatesBottom = el('div');
 
   const message = (text, kind) => {
     status.textContent = text;
@@ -484,7 +486,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   const version = async () => {
     try {
       const res = await fetch(api.pluginFile('manifest.json'), { cache: 'no-store' });
-      return (await res.json()).version || '';
+      return res.ok ? (await res.json()).version || '' : '';
     } catch { return ''; }
   };
 
@@ -497,8 +499,6 @@ CrossPoint.registerPlugin(async (container, api) => {
   let sortChoice = 'default';
   // Второе нажатие «Выгрузить статистику» перезаписывает уже лежащий файл.
   let statsArmed = false;
-  // Автопроверка релиза делается один раз за открытие страницы.
-  let updateChecked = false;
 
   const downloadFailed = (result) =>
     !result || result.error || !result.status || result.status < 200 || result.status >= 300;
@@ -2354,63 +2354,208 @@ CrossPoint.registerPlugin(async (container, api) => {
     const actions = document.createElement('div');
     actions.className = 'ybx-actions';
 
+    const signOutButton = document.createElement('button');
+    signOutButton.type = 'button';
+    signOutButton.textContent = 'Отвязать';
+    signOutButton.onclick = async () => {
+      signOutButton.disabled = true;
+      let revoked = false;
+      try {
+        // Revocation is server-side and covers *all* cp_ credentials for the
+        // current reader, including other tokens previously issued for it.
+        // Never claim a remote logout based on merely clearing SD files.
+        const result = await api.relay('POST', API + '/api/v1/crosspoint/auth/revoke',
+          { Authorization: 'Bearer ' + token.access_token }, '');
+        // A 401 is NOT proof that other previously issued keys were revoked.
+        // Treat it exactly like a network failure: ask before local-only logout.
+        if (!result || result.status !== 204) {
+          throw new Error('сервер не подтвердил отзыв ключа (HTTP ' + (result && result.status) + ')');
+        }
+        revoked = true;
+      } catch (error) {
+        if (!window.confirm('Не удалось отозвать доступ на сервере (' + error.message + '). Отвязать ридер только локально?')) {
+          message('Отвязка отменена.');
+          signOutButton.disabled = false;
+          return;
+        }
+      }
+      try {
+        const cleanupWarnings = [];
+        // Only clear credentials for the plugin's own endpoint: ordinary
+        // account KOSync (including HTTP-only legacy readers) is independent.
+        // A settings read failure must not silently become an empty setting.
+        try {
+          const response = await fetch('/api/settings', { cache: 'no-store' });
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          const settings = await response.json();
+          if (!Array.isArray(settings)) throw new Error('некорректный ответ');
+          if (pointsToYbx(settings)) await writeSettings(SYNC_OFF);
+        } catch (error) {
+          cleanupWarnings.push('не удалось очистить настройки KOSync: ' + error.message);
+        }
+
+        // Mark explicit logout. The legacy fallback MUST NOT reactivate an
+        // old token if this device cannot write into legacy plugin-data.
+        await writeJson(TOKEN_PATH, { disconnected: true });
+        const legacy = await readJson(LEGACY_TOKEN_PATH);
+        if (legacy?.access_token) {
+          try {
+            await writeJson(LEGACY_TOKEN_PATH, { disconnected: true });
+          } catch (error) {
+            cleanupWarnings.push('не удалось очистить старый файл токена');
+          }
+        }
+        token = null;
+        renderSignedOut();
+        const resultMessage = revoked
+          ? 'Доступ на сервере отозван, локальная привязка удалена. Для нового входа используйте QR-код.'
+          : 'Локальная привязка удалена. Полный отзыв доступа не подтверждён: удалите ридер в кабинете YBX.';
+        message(resultMessage + (cleanupWarnings.length ? ' ' + cleanupWarnings.join('; ') + '.' : ''),
+          revoked && !cleanupWarnings.length ? 'ok' : 'err');
+      } catch (error) {
+        message('Ключ на сервере ' + (revoked ? 'отозван' : 'не подтверждён') +
+          ', но очистить локальные настройки не удалось: ' + error.message, 'err');
+      } finally {
+        signOutButton.disabled = false;
+      }
+    };
+    const settingGroup = (heading, description) => {
+      const group = document.createElement('div');
+      group.className = 'ybx-setting-group';
+      const title = document.createElement('h3');
+      title.textContent = heading;
+      const hint = document.createElement('p');
+      hint.className = 'ybx-hint';
+      hint.textContent = description;
+      group.append(title, hint);
+      return group;
+    };
+    const kosyncGroup = settingGroup('KOSync · позиции чтения',
+      'Синхронизация позиции чтения между ридером и другими устройствами.');
+    const kosyncActions = document.createElement('div');
+    kosyncActions.className = 'ybx-actions';
+    kosyncActions.append(syncButton, disableSyncButton, restoreButton);
+    kosyncActions.appendChild(v2ProbeButton);
+    kosyncGroup.append(syncRow, v2Row, kosyncActions);
+
+    const metadataGroup = settingGroup('Метаданные книг',
+      'Отображение названий и авторов из файлов книг.');
+    metadataGroup.appendChild(metadataRows);
+
+    const clippingGroup = settingGroup('Цитаты · Clippings',
+      'Синхронизация цитат и заметок с YBX.');
+    const clippingActions = document.createElement('div');
+    clippingActions.className = 'ybx-actions';
+    clippingActions.append(clippingButton, revokeClipButton);
+    clippingGroup.append(clipRow, clipHint, clippingActions);
+
+    actions.append(sleepButton, sleepCardButton, legacyButton, statsButton, signOutButton);
+    settings.appendChild(rows);
+    settings.append(buildServerSection(), buildSortSection(), kosyncGroup, metadataGroup, clippingGroup);
+    settings.appendChild(statsHint);
+    settings.appendChild(actions);
+    settingsWrap.appendChild(settings);
+
+  }
+
+  // The local updater belongs to the plugin, not a YBX account or a book shelf.
+  // Mount once, outside the profile; keep the check result separate from login/network messages.
+  function mountPluginUpdates() {
+    // The first screen and the controls can be a long scroll apart. Mirror the
+    // status in both places; announce only the one next to the buttons.
+    const overview = section('Версия плагина YBX');
+    const installedLabel = document.createElement('p');
+    installedLabel.textContent = 'Установленная версия неизвестна.';
+    const summary = document.createElement('p');
+    overview.append(installedLabel, summary);
+    updatesTop.appendChild(overview);
+    const settings = section('Обновление плагина');
+    updatesBottom.appendChild(settings);
+    const feedback = document.createElement('p');
+    feedback.id = 'ybx-update-result';
+    feedback.className = 'ybx-hint';
+    feedback.setAttribute('role', 'status');
+    feedback.setAttribute('aria-live', 'polite');
+    feedback.setAttribute('aria-atomic', 'true');
+    const message = text => { summary.textContent = text; feedback.textContent = text; };
     const checkButton = document.createElement('button');
     checkButton.type = 'button';
+    checkButton.setAttribute('aria-describedby', feedback.id);
     checkButton.textContent = 'Проверить обновление';
     const updateButton = document.createElement('button');
     updateButton.type = 'button';
     updateButton.className = 'primary';
     updateButton.textContent = 'Обновить';
     updateButton.hidden = true;
-    // Баннер остаётся на экране, пока читатель решит обновить: в отличие от
-    // строки состояния его не перетирает следующая операция.
-    const updateBanner = document.createElement('p');
-    updateBanner.className = 'ybx-update';
-    updateBanner.hidden = true;
-    const updateBannerTitle = document.createElement('strong');
-    const updateBannerHint = document.createElement('span');
-    updateBannerHint.textContent = 'Обновите плагин здесь или на ридере: '
-      + 'Home → Plugins → Plugin Hub → YBX → Обновить.';
-    updateBanner.append(updateBannerTitle, updateBannerHint);
-    const signOutButton = document.createElement('button');
-    signOutButton.type = 'button';
-    signOutButton.textContent = 'Отвязать';
-    let latest = null;
-    const isNewer = (next, currentVersion) => {
-      const a = String(next).split('.').map(Number);
-      const b = String(currentVersion).split('.').map(Number);
-      for (let i = 0; i < 3; i += 1) {
-        if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+    const hub = 'На ридере: Home → Plugins → Plugin Hub → Community Plugins → YBX.';
+    const validVersion = value => typeof value === 'string' && /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.test(value);
+    const trustedUrl = value => {
+      const url = new URL(value);
+      if (url.protocol !== 'https:' || !['ybx.app', 'my.ybx.app'].includes(url.hostname) ||
+          url.port || url.pathname !== '/crosspoint-plugin/ybx-plugin.zip' ||
+          url.username || url.password || url.search || url.hash) {
+        throw new Error('неверный адрес архива YBX');
       }
-      return false;
+      return url.href;
     };
-    const showUpdate = (available) => {
-      updateBanner.hidden = !available;
-      updateButton.hidden = !available;
-      if (available) updateBannerTitle.textContent = 'Доступна версия ' + latest.version;
-    };
-    const checkForUpdate = async (announce) => {
-      checkButton.disabled = true;
-      if (announce) message('Проверяем обновление…');
+    // Some hosts never settle a relay request while offline. Let the user retry,
+    // ignoring late replies; public metadata checks never mutate the reader.
+    const bounded = async work => {
+      let timer;
       try {
-        const res = await api.relay('GET', UPDATE_URL, {}, '');
-        if (!res || res.status !== 200) throw new Error('HTTP ' + (res && res.status));
-        latest = JSON.parse(res.body);
-        const available = isNewer(latest.version, versionText);
-        showUpdate(available);
-        if (announce) {
-          message(available ? 'Доступна версия ' + latest.version + '.'
-            : 'Установлена последняя версия (' + versionText + ').', 'ok');
+        return await Promise.race([work, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('нет ответа')), 10000);
+        })]);
+      } finally { clearTimeout(timer); }
+    };
+    let latest = null;
+    const checkForUpdate = async () => {
+      if (checkButton.disabled || updateButton.disabled) return;
+      checkButton.disabled = true;
+      latest = null;
+      updateButton.hidden = true;
+      message('Проверяем обновление…');
+      try {
+        const installed = await bounded(version());
+        const known = validVersion(installed);
+        installedLabel.textContent = known ? 'Установлена версия ' + installed + '.' : 'Установленная версия неизвестна.';
+        if (typeof api.relay !== 'function') {
+          message('Эта прошивка не поддерживает проверку из веб-панели. ' + hub);
+          return;
         }
-      } catch (error) {
-        // Найденное раньше предложение обновить остаётся: сбой повторной
-        // проверки не отменяет уже скачанный релиз.
-        if (announce) message('Не удалось проверить обновление: ' + error.message, 'err');
+        const res = await bounded(api.relay('GET', UPDATE_URL, {}, ''));
+        if (!res || res.status !== 200) throw new Error('нет ответа сервера обновлений');
+        const candidate = JSON.parse(res.body);
+        if (candidate?.name !== 'ybx' || !validVersion(candidate.version)) throw new Error('неверные сведения о релизе YBX');
+        const url = trustedUrl(candidate.url);
+        if (!known) {
+          message('Версия в каталоге: ' + candidate.version + '. Не удалось определить установленную версию. ' + hub);
+          return;
+        }
+        if (candidate.version === installed) {
+          message('Установлена последняя версия (' + installed + ').');
+          return;
+        }
+        const currentParts = installed.split('.').map(Number);
+        const delta = candidate.version.split('.').map((v,i) => Number(v) - currentParts[i]).find(n => n !== 0);
+        if (delta < 0) {
+          message('В каталоге версия ' + candidate.version + '; установленная ' + installed + ' новее. Откат не предлагается.');
+          return;
+        }
+        if (typeof api.fetchToSd !== 'function' || typeof api.writeFile !== 'function') {
+          message('Доступна версия ' + candidate.version + '. Эта прошивка не поддерживает установку из веб-панели. ' + hub);
+          return;
+        }
+        latest = {version: candidate.version, url};
+        updateButton.hidden = false;
+        message('Доступна версия ' + latest.version + '. Нажмите «Обновить» внизу страницы. ' + hub);
+      } catch {
+        message('Не удалось проверить обновление. Проверьте связь и нажмите «Проверить обновление» ещё раз.');
       } finally {
         checkButton.disabled = false;
       }
     };
-    checkButton.onclick = () => checkForUpdate(true);
+    checkButton.onclick = checkForUpdate;
     const loadJsZip = async () => {
       if (window.JSZip) return window.JSZip;
       await new Promise((resolve, reject) => {
@@ -2519,18 +2664,13 @@ CrossPoint.registerPlugin(async (container, api) => {
       }
     };
     updateButton.onclick = async () => {
-      if (!latest) return;
+      if (!latest || updateButton.hidden || updateButton.disabled || checkButton.disabled) return;
+      checkButton.disabled = true;
       updateButton.disabled = true;
       message('Скачиваем обновление…');
       const zipPath = DIR + '/update.zip';
       try {
-        const url = new URL(latest.url);
-        if (url.protocol !== 'https:' || !['ybx.app', 'my.ybx.app'].includes(url.hostname) ||
-            url.pathname !== '/crosspoint-plugin/ybx-plugin.zip' ||
-            url.username || url.password || url.search || url.hash) {
-          throw new Error('источник обновления не принадлежит YBX');
-        }
-        const download = await api.fetchToSd(url.href, zipPath);
+        const download = await api.fetchToSd(trustedUrl(latest.url), zipPath);
         if (download.error || (download.status && (download.status < 200 || download.status >= 300))) {
           throw new Error('скачивание: HTTP ' + (download.status || download.error));
         }
@@ -2539,122 +2679,24 @@ CrossPoint.registerPlugin(async (container, api) => {
         if (!res.ok) throw new Error('чтение архива: HTTP ' + res.status);
         const archive = await JSZip.loadAsync(await res.arrayBuffer());
         await applyUpdateArchive(archive, latest.version);
-        showUpdate(false);
-        updateChecked = false;
-        message('Обновлено до ' + latest.version + '. Перезагрузите страницу.', 'ok');
+        updateButton.hidden = true;
+        installedLabel.textContent = 'Установлена версия ' + latest.version + '.';
+        message('Обновлено до ' + latest.version + '. Перезагрузите страницу.');
+        latest = null;
       } catch (error) {
         message('Не удалось обновить: ' + error.message, 'err');
       } finally {
         await fetch('/delete', { method: 'POST', body: new URLSearchParams({ path: zipPath }) })
           .catch(() => {});
+        checkButton.disabled = false;
         updateButton.disabled = false;
       }
     };
-    signOutButton.onclick = async () => {
-      signOutButton.disabled = true;
-      let revoked = false;
-      try {
-        // Revocation is server-side and covers *all* cp_ credentials for the
-        // current reader, including other tokens previously issued for it.
-        // Never claim a remote logout based on merely clearing SD files.
-        const result = await api.relay('POST', API + '/api/v1/crosspoint/auth/revoke',
-          { Authorization: 'Bearer ' + token.access_token }, '');
-        // A 401 is NOT proof that other previously issued keys were revoked.
-        // Treat it exactly like a network failure: ask before local-only logout.
-        if (!result || result.status !== 204) {
-          throw new Error('сервер не подтвердил отзыв ключа (HTTP ' + (result && result.status) + ')');
-        }
-        revoked = true;
-      } catch (error) {
-        if (!window.confirm('Не удалось отозвать доступ на сервере (' + error.message + '). Отвязать ридер только локально?')) {
-          message('Отвязка отменена.');
-          signOutButton.disabled = false;
-          return;
-        }
-      }
-      try {
-        const cleanupWarnings = [];
-        // Only clear credentials for the plugin's own endpoint: ordinary
-        // account KOSync (including HTTP-only legacy readers) is independent.
-        // A settings read failure must not silently become an empty setting.
-        try {
-          const response = await fetch('/api/settings', { cache: 'no-store' });
-          if (!response.ok) throw new Error('HTTP ' + response.status);
-          const settings = await response.json();
-          if (!Array.isArray(settings)) throw new Error('некорректный ответ');
-          if (pointsToYbx(settings)) await writeSettings(SYNC_OFF);
-        } catch (error) {
-          cleanupWarnings.push('не удалось очистить настройки KOSync: ' + error.message);
-        }
-
-        // Mark explicit logout. The legacy fallback MUST NOT reactivate an
-        // old token if this device cannot write into legacy plugin-data.
-        await writeJson(TOKEN_PATH, { disconnected: true });
-        const legacy = await readJson(LEGACY_TOKEN_PATH);
-        if (legacy?.access_token) {
-          try {
-            await writeJson(LEGACY_TOKEN_PATH, { disconnected: true });
-          } catch (error) {
-            cleanupWarnings.push('не удалось очистить старый файл токена');
-          }
-        }
-        token = null;
-        renderSignedOut();
-        const resultMessage = revoked
-          ? 'Доступ на сервере отозван, локальная привязка удалена. Для нового входа используйте QR-код.'
-          : 'Локальная привязка удалена. Полный отзыв доступа не подтверждён: удалите ридер в кабинете YBX.';
-        message(resultMessage + (cleanupWarnings.length ? ' ' + cleanupWarnings.join('; ') + '.' : ''),
-          revoked && !cleanupWarnings.length ? 'ok' : 'err');
-      } catch (error) {
-        message('Ключ на сервере ' + (revoked ? 'отозван' : 'не подтверждён') +
-          ', но очистить локальные настройки не удалось: ' + error.message, 'err');
-      } finally {
-        signOutButton.disabled = false;
-      }
-    };
-    const settingGroup = (heading, description) => {
-      const group = document.createElement('div');
-      group.className = 'ybx-setting-group';
-      const title = document.createElement('h3');
-      title.textContent = heading;
-      const hint = document.createElement('p');
-      hint.className = 'ybx-hint';
-      hint.textContent = description;
-      group.append(title, hint);
-      return group;
-    };
-    const kosyncGroup = settingGroup('KOSync · позиции чтения',
-      'Синхронизация позиции чтения между ридером и другими устройствами.');
-    const kosyncActions = document.createElement('div');
-    kosyncActions.className = 'ybx-actions';
-    kosyncActions.append(syncButton, disableSyncButton, restoreButton);
-    kosyncActions.appendChild(v2ProbeButton);
-    kosyncGroup.append(syncRow, v2Row, kosyncActions);
-
-    const metadataGroup = settingGroup('Метаданные книг',
-      'Отображение названий и авторов из файлов книг.');
-    metadataGroup.appendChild(metadataRows);
-
-    const clippingGroup = settingGroup('Цитаты · Clippings',
-      'Синхронизация цитат и заметок с YBX.');
-    const clippingActions = document.createElement('div');
-    clippingActions.className = 'ybx-actions';
-    clippingActions.append(clippingButton, revokeClipButton);
-    clippingGroup.append(clipRow, clipHint, clippingActions);
-
-    actions.append(sleepButton, sleepCardButton, legacyButton, statsButton, checkButton, updateButton, signOutButton);
-    settings.appendChild(rows);
-    settings.append(buildServerSection(), buildSortSection(), kosyncGroup, metadataGroup, clippingGroup);
-    settings.appendChild(statsHint);
-    settings.appendChild(updateBanner);
-    settings.appendChild(actions);
-    settingsWrap.appendChild(settings);
-    if (!updateChecked) {
-      updateChecked = true;
-      // Релиз проверяется сам при открытии страницы: читатель не должен
-      // догадываться о кнопке «Проверить обновление».
-      checkForUpdate(false);
-    }
+    const actions = document.createElement('div');
+    actions.className = 'ybx-actions';
+    actions.append(checkButton, updateButton);
+    settings.append(feedback, actions);
+    checkForUpdate();
   }
 
   // ── Сервер: По умолчанию / Основной / Чехия / Португалия ────────────────────────
@@ -2801,6 +2843,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     hint.appendChild(text);
     profile.appendChild(hint);
   }
+
+  mountPluginUpdates();
 
   async function refresh() {
     serverChoice = await readServerChoice();

@@ -6,8 +6,8 @@
       "title": "YBX",
       "description": "Яндекс Книги, WB Книги, ЛитРес и загруженные EPUB: объединённая библиотека, поиск и статистика YBX.",
       "author": "YBX",
-      "version": "1.7.4",
-      "base": "https://raw.githubusercontent.com/jhdvp/ybx-crosspoint-plugin/14fed108749eb8b7c86412fb9880a1a255248573/src/ybx.crosspoint-plugin/",
+      "version": "1.7.5",
+      "base": "https://raw.githubusercontent.com/jhdvp/ybx-crosspoint-plugin/984368f0a6bc4747bf35c0ed0c0ae837b0d550fb/src/ybx.crosspoint-plugin/",
       "files": [
         "manifest.json",
         "device.json",

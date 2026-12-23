@@ -2040,7 +2040,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     clippingButton.disabled = !token;
     clippingButton.onclick = async () => {
       clippingButton.disabled = true;
-      let attemptedEnable = false;
+      let attemptedEnable = false, grantRequested = false, grantIssued = false;
       try {
         const latest = await readSettings({ required: true });
         if (clipsEnabled(latest)) {
@@ -2077,31 +2077,32 @@ CrossPoint.registerPlugin(async (container, api) => {
           message('Включение цитат отменено.');
           return;
         }
+        // Save only readable non-secret values; GET /api/settings masks passwords.
+        // An existing KOSync backup is the user's earliest original server.
+        await ensureKosyncBackup({
+          koServerUrl: oldServer, koUsername: oldUser,
+          koMatchMethod: settingValue(latest, 'koMatchMethod'),
+          koSyncBehavior: settingValue(latest, 'koSyncBehavior'),
+          koSyncClippings: settingValue(latest, 'koSyncClippings'),
+          savedAt: new Date().toISOString(),
+        });
+        restoreButton.hidden = false;
         message('Получаем ключ цитат…');
+        grantRequested = true;
         const issued = await api.relay('POST', API + '/api/v1/crosspoint/auth/clippings-key',
           { Authorization: 'Bearer ' + token.access_token }, '');
         if (!issued || issued.status !== 200) {
+          if (issued?.status >= 400 && issued.status < 500) grantRequested = false;
           throw new Error('сервер не выдал ключ цитат (HTTP '
             + (issued?.status || 'нет ответа') + ')');
         }
+        grantIssued = true;
         let body = null;
         try { body = JSON.parse(issued.body || ''); } catch { /* fail closed */ }
         const key = body?.kosync_key;
         if (typeof key !== 'string' || !/^kosync_[A-Za-z0-9_-]{43}$/.test(key)
             || !isClippingsUrl(body.sync_url) || body.clippings_enabled !== true) {
           throw new Error('сервер прислал неподходящий ключ или адрес цитат');
-        }
-        // Save only readable non-secret values; GET /api/settings masks passwords.
-        // An existing KOSync backup is the user's earliest original server.
-        if (!isClippingsUrl(oldServer)) {
-          await ensureKosyncBackup({
-            koServerUrl: oldServer, koUsername: oldUser,
-            koMatchMethod: settingValue(latest, 'koMatchMethod'),
-            koSyncBehavior: settingValue(latest, 'koSyncBehavior'),
-            koSyncClippings: settingValue(latest, 'koSyncClippings'),
-            savedAt: new Date().toISOString(),
-          });
-          restoreButton.hidden = false;
         }
         attemptedEnable = true;
         await writeSettings({
@@ -2137,9 +2138,17 @@ CrossPoint.registerPlugin(async (container, api) => {
       } catch (error) {
         if (attemptedEnable) {
           try { await writeSettings({ koSyncClippings: 0 }); } catch { /* safety best effort */ }
-          try { await revokeClippingKey(); } catch { revokeClipButton.hidden = false; }
         }
-        message('Не удалось настроить синхронизацию цитат: ' + error.message, 'err');
+        if (grantIssued) {
+          try { await revokeClippingKey(); revokeClipButton.hidden = true; }
+          catch { revokeClipButton.hidden = false; }
+        } else if (grantRequested) {
+          // Uncertain acknowledgement: do not mint twice or silently revoke a
+          // user's pre-existing grant. Offer the explicit cleanup action.
+          revokeClipButton.hidden = false;
+        }
+        message('Не удалось настроить синхронизацию цитат: ' + error.message
+          + (!revokeClipButton.hidden && grantRequested ? '. Если ключ остался активен, нажмите «Отозвать ключ цитат».' : ''), 'err');
       } finally {
         clippingButton.disabled = !token;
       }

@@ -700,5 +700,5 @@ test('the module ships no console logging, uses Bearer on the session route, and
   assert.ok(litres.includes('writeLitresSidecar') && litres.includes("api.writeFile(dest + '.meta.json'"));
   assert.doesNotMatch(litres, /writeJson|config\.json|TOKEN_PATH|pluginFile/);
   assert.equal(JSON.parse(readFileSync('src/ybx.crosspoint-plugin/device.json', 'utf8'))
-    .download.url, 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.4');
+    .download.url, 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.5');
 });

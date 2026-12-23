@@ -185,9 +185,9 @@ test('settings failure must block mutation, not imply that settings are blank', 
 function syncScenario({
   confirm = true, synced = true, server = null, settingsFailure = false,
   quoteSync = false,
-  dropWrite = false, dropUser = false, refreshFailure = false, authStatus = 200,
+  dropWrite = false, dropUser = false, dropOption = null, hidden = [], stringify = false, refreshFailure = false, authStatus = 200,
   keyStatus = 200, keyBody = JSON.stringify({ kosync_key: 'kosync_test', username: 'ybx' }),
-  username = null,
+  username = null, backup = null, backupUnreadable = false, backupNotSaved = false,
 } = {}) {
   const writes = [], messages = [], confirmations = [], authCalls = [];
   const token = { access_token: 'cp_new' };
@@ -195,13 +195,20 @@ function syncScenario({
     koServerUrl: server ?? (synced ? 'http://sync.ybx.app/api/v1/crosspoint/kosync' : ''),
     koUsername: username ?? (server?.includes('/kosync') && !server.includes('/api/v1/')
       ? 'account_name' : 'ybx'),
-    koPassword: 'masked',
+    koPassword: 'masked', koMatchMethod: 1, koSyncBehavior: 1,
     koSyncClippings: Number(quoteSync),
   };
   let reads = 0;
   const saved = [];
+  let previous = backup;
   const context = vm.createContext({
     token, Error, URL, Date,
+    fetch: async (url, opts) => {
+      assert.match(url, /^\/download\?path=/);
+      assert.equal(opts.cache, 'no-store');
+      return { status: backupUnreadable ? 503 : previous === null ? 404 : 200,
+        ok: !backupUnreadable && previous !== null, json: async () => previous };
+    },
     clipsEnabled: (settings) => Number(settings.find((row) => row.key === 'koSyncClippings')?.value || 0) === 1,
     btoa: (s) => Buffer.from(s).toString('base64'),
     API: 'https://my.ybx.app',
@@ -221,19 +228,19 @@ function syncScenario({
     clippingButton: { textContent: '' },
     restoreButton: { hidden: true },
     KOSYNC_PREVIOUS: '/.crosspoint/plugins/ybx/kosync-previous.json',
-    writeJson: async (path, value) => { saved.push([path, value]); },
+    writeJson: async (path, value) => { saved.push([path, value]); if (!backupNotSaved) previous = value; },
     window: { confirm: (prompt) => { confirmations.push(prompt); return confirm; } },
     readSettings: async () => {
       reads += 1;
       if (settingsFailure || (refreshFailure && reads > 1)) throw new Error('settings HTTP 503');
-      return Object.entries(stored).map(([key, value]) => ({ key, value }));
+      return Object.entries(stored).filter(([key]) => !hidden.includes(key)).map(([key, value]) => ({ key, value: stringify && typeof value === 'number' ? String(value) : value }));
     },
     settingValue: (rows, key) => rows.find((row) => row.key === key)?.value,
     KOSYNC_URL: 'http://sync.ybx.app/api/v1/crosspoint/kosync',
     writeSettings: async (value) => {
       writes.push(value);
       if (!dropWrite) for (const [key, val] of Object.entries(value)) {
-        if (dropUser && key === 'koUsername') continue;
+        if (dropUser && key === 'koUsername' || key === dropOption) continue;
         stored[key] = val;
       }
     },
@@ -263,6 +270,14 @@ test('rotation mints the narrow key over TLS and validates it on the sync host',
     'Basic ' + Buffer.from('ybx:kosync_test').toString('base64'));
   assert.equal(host.context.syncButton.disabled, false);
   assert.match(host.messages.at(-1)[0], /Ключ обновлён/);
+});
+
+test('rotation does not confirm the requested endpoint if the reader kept a different YBX address', async () => {
+  const host = syncScenario({ server: 'https://my.ybx.app/api/v1/crosspoint/kosync', dropOption: 'koServerUrl' });
+  await host.context.syncButton.onclick();
+  assert.match(host.messages.at(-1)[0], /не сохранил выбранный адрес/);
+  assert.equal(host.messages.at(-1)[1], 'err');
+  assert.equal(getAuthCalls(host).length, 0);
 });
 
 test('the ordinary KOSync button cannot downgrade quote-enabled HTTPS credentials to HTTP', async () => {
@@ -361,6 +376,120 @@ test('good settings and server token response are reported as verified, not sync
   assert.match(host.messages.at(-1)[0], /Проверьте/);
   assert.doesNotMatch(host.messages.at(-1)[0], /Готово|синхронизируется/);
   assert.equal(host.context.syncValue.textContent, 'YBX · через плагин');
+});
+
+for (const name of ['koMatchMethod', 'koSyncBehavior']) {
+  test('ordinary setup rejects a partial HTTP 200 write of ' + name, async () => {
+    const host = syncScenario({ synced: false, dropOption: name });
+    host.stored[name] = 0;
+    await host.context.syncButton.onclick();
+    assert.equal(host.messages.at(-1)[1], 'err');
+    assert.match(host.messages.at(-1)[0], new RegExp(name));
+    assert.equal(getAuthCalls(host).length, 0);
+    assert.equal(host.writes.length, 1, 'no speculative rollback/retry');
+    assert.equal(host.saved.length, 1);
+    assert.equal(host.saved[0][1][name], 0);
+    assert.equal(host.context.restoreButton.hidden, false);
+  });
+
+  test('old reader hiding ' + name + ' is not rewritten or issued a key', async () => {
+    const host = syncScenario({ synced: false, hidden: [name] });
+    await host.context.syncButton.onclick();
+    assert.equal(host.messages.at(-1)[1], 'err');
+    assert.match(host.messages.at(-1)[0], new RegExp(name));
+    assert.equal(host.writes.length + host.authCalls.length + host.saved.length, 0);
+  });
+}
+
+test('string enum values prove the visible setup, not delivery', async () => {
+  const host = syncScenario({ synced: false, stringify: true });
+  await host.context.syncButton.onclick();
+  assert.equal(host.messages.at(-1)[1], 'ok');
+  assert.match(host.messages.at(-1)[0], /Проверьте/);
+  assert.equal(getAuthCalls(host).length, 1);
+});
+
+test('retry does not replace the only prior settings after a partial change', async () => {
+  const prior = { koServerUrl: 'https://previous.example/kosync', koUsername: 'reader',
+    koMatchMethod: 0, koSyncBehavior: 0 };
+  const host = syncScenario({ synced: false, backup: prior });
+  await host.context.syncButton.onclick();
+  assert.equal(host.saved.length, 0);
+  assert.equal(host.context.restoreButton.hidden, false);
+  assert.equal(host.messages.at(-1)[1], 'ok');
+});
+
+for (const options of [{ backup: {}, backupUnreadable: true }, { backupNotSaved: true }]) {
+  test('unreadable original backup fails closed before key mint: ' + JSON.stringify(options), async () => {
+    const host = syncScenario({ synced: false, ...options });
+    await host.context.syncButton.onclick();
+    assert.equal(host.authCalls.length + host.writes.length, 0);
+    assert.equal(host.messages.at(-1)[1], 'err');
+  });
+}
+
+test('rotating a key preserves manual settings and does not imply matched book/automatic sync', async () => {
+  const host = syncScenario();
+  host.stored.koMatchMethod = 0;
+  host.stored.koSyncBehavior = 0;
+  await host.context.syncButton.onclick();
+  assert.equal(host.stored.koMatchMethod, 0);
+  assert.equal(host.stored.koSyncBehavior, 0);
+  assert.match(host.context.syncValue.textContent, /проверьте сопоставление/);
+});
+
+const restoreSource = extract("    const restoreButton = document.createElement('button');",
+  '    // Reader-side off');
+async function restoreHost({ drop = null, savedModes = true, readError = false, deleteStatus = 200 } = {}) {
+  const backup = { koServerUrl: 'https://original.example/kosync', koUsername: 'old',
+    ...(savedModes ? { koMatchMethod: 0, koSyncBehavior: 0 } : {}) };
+  const stored = { koServerUrl: 'https://sync.example', koUsername: 'ybx',
+    koMatchMethod: 1, koSyncBehavior: 1, koSyncClippings: 1 };
+  const messages = [], deletes = [], writes = [];
+  const ctx = vm.createContext({
+    document: { createElement: () => ({}) }, URLSearchParams, URL, Date,
+    KOSYNC_PREVIOUS: '/backup.json', readJson: async () => backup,
+    window: { confirm: () => true }, settingValue: (rows, key) => rows.find(x => x.key === key)?.value,
+    fetch: async (...args) => {
+      if (args[0].startsWith('/download?')) {
+        assert.equal(args[1].cache, 'no-store');
+        return { status: 200, ok: true, json: async () => backup };
+      }
+      deletes.push(args); return { ok: deleteStatus === 200 };
+    },
+    readSettings: async () => { if (readError) throw Error('HTTP 503');
+      return Object.entries(stored).map(([key,value]) => ({key,value: typeof value === 'number' ? String(value) : value})); },
+    writeSettings: async (values) => { writes.push(values); for (const [k,v] of Object.entries(values)) if(k !== drop) stored[k] = v; },
+    syncValue: {}, disableSyncButton: {}, syncButton: {}, clipValue: {}, clippingButton: {},
+    message: (...args) => messages.push(args),
+  });
+  vm.runInContext(syncUrlHelpers, ctx);
+  await vm.runInContext('(async () => {' + restoreSource + '; globalThis.button=restoreButton; })()', ctx);
+  await ctx.button.onclick();
+  return { ctx, messages, deletes, writes };
+}
+for (const drop of ['koServerUrl', 'koUsername', 'koMatchMethod', 'koSyncBehavior', 'koSyncClippings']) {
+  test('restore keeps original backup when HTTP 200 silently drops ' + drop, async () => {
+    const h = await restoreHost({ drop });
+    assert.equal(h.messages.at(-1)[1], 'err');
+    assert.equal(h.deletes.length, 0);
+    assert.equal(h.ctx.button.hidden, false);
+    assert.equal(h.writes.length, 1);
+  });
+}
+test('restore only consumes old backup on visible readback; unknown result is retryable', async () => {
+  const lost = await restoreHost({ readError: true });
+  assert.equal(lost.deletes.length, 0);
+  assert.equal(lost.messages.at(-1)[1], 'err');
+  for (const savedModes of [true, false]) {
+    const good = await restoreHost({ savedModes });
+    assert.equal(good.deletes.length, 1);
+    assert.equal(good.messages.at(-1)[1], 'ok');
+    assert.match(good.messages.at(-1)[0], /пароль на ридере/);
+  }
+  const badDelete = await restoreHost({ deleteStatus: 500 });
+  assert.equal(badDelete.ctx.button.hidden, false);
+  assert.equal(badDelete.messages.at(-1)[1], 'err');
 });
 
 test('server refuses a token: show error despite saved URL and user', async () => {

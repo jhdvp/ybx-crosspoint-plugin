@@ -462,7 +462,43 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
     return key;
   };
-  const verifyPluginSync = async (credential) => {
+  // Stock settings mask the password and may ignore a field on HTTP 200.
+  // Never infer an enum from a boolean, a missing value or a truthy string.
+  const enumValue = (value) => ((Number.isSafeInteger(value) && value >= 0)
+    || (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value))) ? String(value) : null;
+  const progressEnum = (settings, name) => enumValue(settingValue(settings, name));
+  const validKosyncBackup = (backup) => backup && typeof backup.koServerUrl === 'string'
+    && typeof backup.koUsername === 'string' && ['koMatchMethod', 'koSyncBehavior'].every((name) =>
+      backup[name] == null || enumValue(backup[name]) !== null);
+  // Unlike the rendering-only readJson helper, distinguish a missing file from
+  // a failed read and bypass the browser cache. Never include a bad payload
+  // (which may contain private settings) in a displayed error.
+  const readKosyncBackup = async () => {
+    const res = await fetch('/download?path=' + encodeURIComponent(KOSYNC_PREVIOUS), { cache: 'no-store' });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error('резервная копия KOSync недоступна (HTTP ' + res.status + ')');
+    let value;
+    try { value = await res.json(); } catch { /* malformed backup, not absent */ }
+    if (!validKosyncBackup(value)) throw new Error('повреждена резервная копия KOSync');
+    return value;
+  };
+  const requireProgressModes = (settings, afterWrite) => {
+    for (const name of ['koMatchMethod', 'koSyncBehavior']) {
+      const actual = progressEnum(settings, name);
+      if (actual === null) throw new Error('ридер не показывает параметр ' + name
+        + '; проверьте настройки KOSync на ридере');
+      if (afterWrite && actual !== '1') throw new Error('ридер не сохранил параметр ' + name
+        + '; проверьте настройки или верните прежний KOSync');
+    }
+  };
+  // Only a label for visible settings. It is not a reader/provider delivery receipt.
+  const pluginSyncLabel = (settings) => {
+    if (settingValue(settings, 'koUsername') !== 'ybx') return 'YBX · проверьте логин';
+    if (progressEnum(settings, 'koMatchMethod') !== '1') return 'YBX · проверьте сопоставление книг';
+    if (progressEnum(settings, 'koSyncBehavior') !== '1') return 'YBX · проверьте режим синхронизации';
+    return 'YBX · через плагин';
+  };
+  const verifyPluginSync = async (credential, { progressSetup = false, expectedUrl = null } = {}) => {
     // Firmware hides koPassword from GET /api/settings: validate the visible
     // fields and separately validate the issued credential with the real
     // endpoint. Neither establishes that the *stored* password works on the
@@ -471,6 +507,10 @@ CrossPoint.registerPlugin(async (container, api) => {
     if (!pointsToYbx(stored) || settingValue(stored, 'koUsername') !== 'ybx') {
       throw new Error('ридер не сохранил адрес или пользователя YBX');
     }
+    if (expectedUrl !== null && settingValue(stored, 'koServerUrl') !== expectedUrl) {
+      throw new Error('ридер не сохранил выбранный адрес KOSync');
+    }
+    if (progressSetup) requireProgressModes(stored, true);
     // Verify against the address the reader actually saved, so a reader still
     // on the old https endpoint and one moved to the http sync host are both
     // checked honestly. syncMode has already rejected ports, credentials and
@@ -482,6 +522,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       throw new Error('сервер не подтвердил ключ синхронизации (HTTP '
         + (result && result.status || 'нет ответа') + ')');
     }
+    return stored;
   };
   const version = async () => {
     try {
@@ -1770,7 +1811,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     syncValue.className = 'ybx-value';
     const current = await readSettings();
     const mode = syncMode(current);
-    syncValue.textContent = mode === 'plugin' ? 'YBX · через плагин'
+    syncValue.textContent = mode === 'plugin' ? pluginSyncLabel(current)
       : mode === 'account' ? 'YBX · отдельный аккаунт'
       : 'не настроено через YBX';
     syncRow.append(syncLabel, syncValue);
@@ -1874,9 +1915,18 @@ CrossPoint.registerPlugin(async (container, api) => {
     restoreButton.textContent = 'Вернуть прежний KOSync';
     restoreButton.hidden = !(await readJson(KOSYNC_PREVIOUS));
     restoreButton.onclick = async () => {
-      const previous = await readJson(KOSYNC_PREVIOUS);
-      if (!previous) { restoreButton.hidden = true; return; }
-      const where = previous.koServerUrl || 'облако CrossPoint Sync';
+      let previous;
+      try { previous = await readKosyncBackup(); }
+      catch (error) { message('Не удалось прочитать прежний KOSync: ' + error.message, 'err'); return; }
+      if (!previous) {
+        message('Резервная копия настроек KOSync недоступна, ничего не изменено.', 'err');
+        return;
+      }
+      let where = 'облако CrossPoint Sync';
+      if (previous.koServerUrl) {
+        try { where = new URL(previous.koServerUrl).hostname || 'свой сервер'; }
+        catch { where = 'свой сервер'; }
+      }
       if (!window.confirm('Вернуть прежний KOSync (' + where + ')? Введите пароль KOSync заново на ридере.')) return;
       restoreButton.disabled = true;
       try {
@@ -1886,12 +1936,32 @@ CrossPoint.registerPlugin(async (container, api) => {
           if (previous[key] !== undefined && previous[key] !== null) values[key] = previous[key];
         }
         await writeSettings(values);
-        await fetch('/delete', { method: 'POST', body: new URLSearchParams({ path: KOSYNC_PREVIOUS }) });
+        const actual = await readSettings({ required: true });
+        for (const name of ['koServerUrl', 'koUsername']) {
+          if (settingValue(actual, name) !== values[name]) {
+            throw new Error('ридер не подтвердил ' + name + '; резервная копия сохранена');
+          }
+        }
+        for (const name of ['koMatchMethod', 'koSyncBehavior', 'koSyncClippings']) {
+          if (values[name] == null) continue;
+          // Old readers may not expose clippings at all. Never infer "off" in
+          // this case; keep its UI state unknown rather than invent a receipt.
+          if (name === 'koSyncClippings' && settingValue(actual, name) == null
+              && previous.koSyncClippings == null) continue;
+          const value = settingValue(actual, name);
+          const confirmed = name === 'koSyncClippings'
+            ? [0, '0', false, 'false'].includes(value) : enumValue(value) === String(values[name]);
+          if (!confirmed) {
+            throw new Error('ридер не подтвердил ' + name + '; резервная копия сохранена');
+          }
+        }
+        const removed = await fetch('/delete', { method: 'POST', body: new URLSearchParams({ path: KOSYNC_PREVIOUS }) });
+        if (!removed.ok) throw new Error('параметры восстановлены, но копию не удалось убрать; введите пароль на ридере');
         restoreButton.hidden = true;
         syncValue.textContent = 'свой сервер';
         disableSyncButton.hidden = true;
         syncButton.textContent = 'Настроить KOSync';
-        clipValue.textContent = 'Выключена';
+        clipValue.textContent = settingValue(actual, 'koSyncClippings') == null ? 'Не проверено' : 'Выключена';
         clippingButton.textContent = 'Включить синхронизацию цитат';
         message('Прежний KOSync возвращён, введите пароль на ридере.', 'ok');
       } catch (error) {
@@ -2069,8 +2139,8 @@ CrossPoint.registerPlugin(async (container, api) => {
           // is safe to store where a TLS-limited Xteink can still reach it.
           const key = await fetchKosyncKey();
           await writeSettings({ koServerUrl: KOSYNC_URL, koPassword: key });
-          await verifyPluginSync(key);
-          syncValue.textContent = 'YBX · через плагин';
+          const saved = await verifyPluginSync(key, { expectedUrl: KOSYNC_URL });
+          syncValue.textContent = pluginSyncLabel(saved);
           disableSyncButton.hidden = false;
           syncButton.textContent = 'Обновить ключ KOSync';
           message('Ключ обновлён. Проверьте синхронизацию позиции на ридере.', 'ok');
@@ -2097,16 +2167,29 @@ CrossPoint.registerPlugin(async (container, api) => {
           message('Настройка KOSync отменена.');
           return;
         }
+        // Refuse to mint/replace credentials on legacy readers that cannot
+        // expose both modes. Keep the existing server and owner settings intact.
+        requireProgressModes(latest, false);
         message('Настраиваем KOSync…');
-        const key = await fetchKosyncKey();
-        await writeJson(KOSYNC_PREVIOUS, {
+        // A retry after a partial settings write must not overwrite the original
+        // backup with this attempt's intermediate state. A failed SD read is
+        // not evidence of absence. Do not copy the password into this file.
+        const existing = await readKosyncBackup();
+        const snapshot = {
           koServerUrl: configuredServer || '',
           koUsername: settingValue(latest, 'koUsername') || '',
           koMatchMethod: settingValue(latest, 'koMatchMethod'),
           koSyncBehavior: settingValue(latest, 'koSyncBehavior'),
           savedAt: new Date().toISOString(),
-        });
+        };
+        if (!existing) await writeJson(KOSYNC_PREVIOUS, snapshot);
+        const backup = await readKosyncBackup();
+        if (!validKosyncBackup(backup) || (!existing && !Object.keys(snapshot)
+          .every((name) => backup[name] === snapshot[name]))) {
+          throw new Error('не удалось подтвердить резервную копию прежних настроек');
+        }
         restoreButton.hidden = false;
+        const key = await fetchKosyncKey();
         await writeSettings({
           koServerUrl: KOSYNC_URL,
           koUsername: 'ybx',
@@ -2117,12 +2200,13 @@ CrossPoint.registerPlugin(async (container, api) => {
         // POST may succeed while firmware drops unknown keys. The readback
         // validates visible settings; server auth validates the credential.
         // Only the reader's next sync proves its masked password was stored.
-        await verifyPluginSync(key);
+        await verifyPluginSync(key, { progressSetup: true, expectedUrl: KOSYNC_URL });
         syncValue.textContent = 'YBX · через плагин';
         disableSyncButton.hidden = false;
         syncButton.textContent = 'Обновить ключ KOSync';
         message('KOSync настроен. Проверьте синхронизацию позиции на ридере.', 'ok');
       } catch (error) {
+        syncValue.textContent = 'KOSync · настройка не подтверждена';
         message('Не удалось настроить синхронизацию: ' + error.message, 'err');
       } finally {
         // After confirmation or cancellation, this action remains available

@@ -169,6 +169,7 @@ CrossPoint.registerPlugin(async (container, api) => {
         background:var(--plate); font-size:14px; }
       .ybx-status.ok { border-color:var(--ok); }
       .ybx-status.err { border-color:var(--err); }
+      .ybx-status.warn { border-style:dashed; }
       .ybx-section { margin-top:20px; }
       .ybx-section:first-of-type { margin-top:0; }
       .ybx-h { display:flex; align-items:baseline; justify-content:space-between;
@@ -1037,6 +1038,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = label || 'Скачать с ЛитРес на ридер';
+    let bindingNote;
+    let unconfirmedPath;
     button.onclick = async () => {
       const caption = button.textContent;
       button.disabled = true;
@@ -1044,7 +1047,21 @@ CrossPoint.registerPlugin(async (container, api) => {
       message('Скачиваем книгу на ридер…');
       try {
         const result = await downloadLitresBook(record);
-        if (result.ok && result.via === 'litres') {
+        if (result.ok && result.warning === 'sidecar_unconfirmed') {
+          const text = 'Книга скачана: ' + result.path
+            + '. Привязка файла для синхронизации не подтверждена.';
+          message(text, 'warn');
+          if (!bindingNote) {
+            bindingNote = document.createElement('small');
+            bindingNote.className = 'ybx-sub';
+            bindingNote.setAttribute('role', 'status');
+            button.parentNode?.appendChild(bindingNote);
+          }
+          bindingNote.textContent = text;
+          bindingNote.hidden = false;
+          unconfirmedPath = result.path;
+        } else if (result.ok && result.via === 'litres') {
+          if (bindingNote && unconfirmedPath === result.path) bindingNote.hidden = true;
           message('Книга скачана с ЛитРес: ' + result.path, 'ok');
         } else if (result.ok) {
           message('Напрямую не вышло (' + result.fallback + '), книга скачана через сервер YBX.', 'ok');
@@ -1250,9 +1267,11 @@ CrossPoint.registerPlugin(async (container, api) => {
     const bookId = String((record && record.id) || '');
     if (!dest || !bookId) return false;
     try {
-      await api.writeFile(dest + '.meta.json', b64(JSON.stringify(
-        { book_id: bookId, provider: 'litres' })));
-      return true;
+      const body = JSON.stringify({ book_id: bookId, provider: 'litres' });
+      const reply = await api.writeFile(dest + '.meta.json', b64(body));
+      // Stock plugin-fs acknowledges committed bytes. A missing/partial reply is
+      // not proof of this binding, nor proof that the reader lost the file.
+      return reply?.ok === true && reply.bytes === new TextEncoder().encode(body).length;
     } catch { return false; }
   };
 
@@ -1373,8 +1392,9 @@ CrossPoint.registerPlugin(async (container, api) => {
         && result.status >= 200 && result.status < 300
         && result.complete !== false
         && (!hasBytes || (Number.isFinite(bytes) && bytes > 0))) {
-      await writeLitresSidecar(path, record);
-      return { ok: true, path, format: picked.format, bytes, subscription };
+      const bound = await writeLitresSidecar(path, record);
+      return { ok: true, path, format: picked.format, bytes, subscription,
+        ...(bound ? {} : { warning: 'sidecar_unconfirmed' }) };
     }
     // 401/403 — не куплено или сессия истекла; сервер знает про свою копию больше.
     return { ok: false, reason: 'ЛитРес не отдал файл (HTTP '
@@ -1462,6 +1482,7 @@ CrossPoint.registerPlugin(async (container, api) => {
         ok: result.ok === true,
         via: result.via || 'ybx',
         format: result.format || '',
+        ...(result.warning ? { warning: result.warning } : {}),
         reason: result.ok ? '' : String(result.reason || 'не удалось'),
       };
     });

@@ -78,7 +78,8 @@ const groupedFiles = JSON.stringify({ payload: { data: [
 function element() {
   return {
     children: [], style: {}, hidden: false, disabled: false,
-    appendChild(child) { this.children.push(child); },
+    appendChild(child) { child.parentNode = this; this.children.push(child); },
+    setAttribute(k, v) { this[k] = v; },
     append(...children) { this.children.push(...children); },
     replaceChildren() { this.children.length = 0; },
   };
@@ -104,7 +105,10 @@ function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDevic
   };
   const send = (kind, rest) => {
     calls.push({ kind, ...rest });
-    const result = answer(rest.url);
+    const result = kind === 'write'
+      ? (Object.hasOwn(responses, 'sidecar') ? responses.sidecar
+        : { ok: true, bytes: Buffer.from(rest.content, 'base64').length })
+      : answer(rest.url);
     if (result instanceof Error) throw result;
     return result;
   };
@@ -308,6 +312,66 @@ test('a subscription book keeps the name up to the first dot and writes its side
   assert.deepEqual(h.byHost('www.litres.ru')[0].headers, { Cookie: `SID=${SID}` });
   assert.equal(h.writes.length, 1);
   assert.deepEqual(sidecarBody(h.writes[0]), { book_id: 'litres--4711', provider: 'litres' });
+});
+
+test('a failed or unconfirmed binding is visible by the clicked download button; saved file is untouched', async () => {
+  for (const sidecar of [new Error('SD write failed'), { ok: false }, { ok: true, bytes: 0 },
+    { ok: true, bytes: 3 }, { ok: true }, null]) {
+    const h = harness({ responses: {
+      sidecar,
+      subscription: { status: 200, body: JSON.stringify({ items: [BOOK] }) },
+    } });
+    await h.litres.renderLibrary();
+    const [, load, holder] = h.profile.children[0].children;
+    await load.onclick();
+    const actions = holder.children[0].children[2];
+    const button = actions.children[0];
+    await button.onclick();
+    assert.equal(h.messages.at(-1)[1], 'warn', 'partial success has its own state');
+    assert.match(h.messages.at(-1)[0], /скачан/i);
+    assert.match(h.messages.at(-1)[0], /привязка.*не подтверждена/i);
+    assert.equal(actions.children.length, 2, 'warning is visible beside the button without scrolling');
+    assert.match(actions.children[1].textContent, /привязка.*не подтверждена/i);
+    assert.equal(button.disabled, false);
+    assert.equal(h.writes.length, 1);
+    assert.equal(h.net.filter(c => c.kind === 'fetch').length, 1, 'no second download or fallback');
+  }
+});
+
+test('only an explicit repeated click runs another transfer; same-file confirmed binding clears the note', async () => {
+  const responses = { sidecar: new Error('write failed'),
+    catalog: { status: 200, body: JSON.stringify({ items: [BOOK] }) } };
+  const h = harness({ responses });
+  await h.litres.renderLibrary();
+  const [, load, holder] = h.profile.children[0].children;
+  await load.onclick();
+  const actions = holder.children[0].children[2];
+  const button = actions.children[0];
+  await button.onclick();
+  await button.onclick();
+  assert.equal(actions.children.length, 2, 'only one inline warning');
+  assert.equal(actions.children[1].hidden, false);
+  delete responses.sidecar;
+  await button.onclick();
+  assert.equal(actions.children[1].hidden, true);
+  assert.equal(h.messages.at(-1)[1], 'ok');
+  assert.equal(h.net.filter(c => c.kind === 'fetch').length, 3);
+});
+
+test('sidecar failure is a partial success, not a failed download, for EPUB and FB3 job callers', async () => {
+  for (const extension of ['epub', 'fb3']) {
+    const h = harness({ responses: { sidecar: new Error('do not expose raw failure'),
+      files: { status: 200, body: JSON.stringify({ payload: { data: [
+        { id: 47, extension, filename: 'synthetic.' + extension },
+      ] } }) },
+    } });
+    const info = await h.actions['litres-download']({ id: BOOK.id, subscription: false });
+    assert.deepEqual({...info}, { ok: true, via: 'litres', format: extension, reason: '',
+      warning: 'sidecar_unconfirmed' });
+    assert.ok(Buffer.byteLength(JSON.stringify(info)) < 192);
+    assert.equal(h.net.filter(c => c.kind === 'fetch').length, 1);
+    assert.equal(h.writes.length, 1);
+  }
 });
 
 test('grouped and flat answers are flattened, and only the main file is chosen', async () => {

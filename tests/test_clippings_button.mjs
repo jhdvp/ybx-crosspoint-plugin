@@ -12,7 +12,10 @@ const constStart = js.indexOf('  const CLIPPINGS_KOSYNC_URLS');
 const constEnd = js.indexOf('  const KOSYNC_PREVIOUS', constStart);
 assert.ok(constStart > 0 && constEnd > constStart, 'read actual clippings constants');
 const realConstants = js.slice(constStart, constEnd);
-const realHandler = realConstants + js.slice(first, last)
+const backupStart = js.indexOf('  const enumValue = ');
+const backupEnd = js.indexOf('  const requireProgressModes = ', backupStart);
+assert.ok(backupStart > 0 && backupEnd > backupStart);
+const realHandler = realConstants + js.slice(backupStart, backupEnd) + js.slice(first, last)
   + '\nglobalThis.clippingButton = clippingButton; globalThis.revokeClipButton = revokeClipButton;';
 const BASE = 'https://my.ybx.app/api/v1/crosspoint/kosync';
 const EU_BASE = 'https://emy.ybx.app/api/v1/crosspoint/kosync';
@@ -21,13 +24,13 @@ const KEY = 'kosync_' + 'a'.repeat(43);
 function scenario({ enabled = false, consent = true, relayStatus = 200,
   response = { kosync_key: KEY, sync_url: BASE, clippings_enabled: true },
   failReadback = false, relayAvailable = true, revokeFails = false, oldServer = '',
-  token = { access_token: 'cp_valid' }, existingBackup = null } = {}) {
+  token = { access_token: 'cp_valid' }, existingBackup = null, backupStatus = null } = {}) {
   const values = { koServerUrl: oldServer, koUsername: '', koPassword: '',
     koServerType: 2, koMatchMethod: 0, libraryUseMetadata: 0, koSendMetadata: 0,
     koSyncBehavior: 0, koSyncClippings: Number(enabled) };
   const writes = [], messages = [], calls = [], confirms = [], backups = [];
   const revokeResponse = { status: revokeFails ? 503 : 204 };
-  let reads = 0;
+  let reads = 0; let backup = existingBackup;
   const context = vm.createContext({
     document: { createElement: () => ({ type: '', className: '', disabled: false,
       textContent: '', onclick: null }) },
@@ -40,13 +43,18 @@ function scenario({ enabled = false, consent = true, relayStatus = 200,
     readSettings: async () => {
       reads++;
       if (failReadback && reads > 1) throw new Error('settings readback failed');
-      return Object.entries(values).map(([key, value]) => ({ key, value }));
+      return Object.entries(values).map(([key, value]) => key === 'koPassword' ? { key, hasPassword: Boolean(value) } : { key, value });
     },
     writeSettings: async (data) => {
       writes.push({ ...data }); Object.assign(values, data);
     },
-    readJson: async () => existingBackup,
-    writeJson: async (path, value) => backups.push({ path, value }),
+    fetch: async (url, opts) => {
+      assert.match(url, /^\/download\?path=/);
+      assert.equal(opts.cache, 'no-store');
+      const status = backupStatus ?? (backup ? 200 : 404);
+      return { status, ok: status === 200, json: async () => backup };
+    },
+    writeJson: async (path, value) => { backup = value; backups.push({ path, value }); },
     api: { relay: relayAvailable ? async (...args) => {
       calls.push(args);
       if (String(args[1]).endsWith('/auth/clippings-key/revoke')) return { status: revokeResponse.status };
@@ -235,4 +243,13 @@ test('Portuguese clippings endpoint is trusted and saved unchanged', async () =>
   const t = scenario({ response: { kosync_key: KEY, sync_url: base, clippings_enabled: true } });
   await t.click();
   assert.equal(t.values.koServerUrl, base);
+});
+
+
+test('quote opt-in does not overwrite the shared backup after transient SD read failure', async () => {
+  const prior = { koServerUrl: 'https://previous.example/kosync', koUsername: 'reader' };
+  const t = scenario({ existingBackup: prior, oldServer: 'https://other.example/kosync', backupStatus: 503 });
+  await t.click();
+  assert.equal(t.backups.length + t.writes.length, 0);
+  assert.equal(t.messages.at(-1)[1], 'err');
 });

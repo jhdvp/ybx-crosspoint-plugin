@@ -187,7 +187,7 @@ function syncScenario({
   quoteSync = false,
   dropWrite = false, dropUser = false, dropOption = null, hidden = [], stringify = false, refreshFailure = false, authStatus = 200,
   keyStatus = 200, keyBody = JSON.stringify({ kosync_key: 'kosync_test', username: 'ybx' }),
-  username = null, backup = null, backupUnreadable = false, backupNotSaved = false,
+  username = null, backup = null, backupUnreadable = false, backupNotSaved = false, receipt = true, postReceipt = receipt,
 } = {}) {
   const writes = [], messages = [], confirmations = [], authCalls = [];
   const token = { access_token: 'cp_new' };
@@ -233,7 +233,9 @@ function syncScenario({
     readSettings: async () => {
       reads += 1;
       if (settingsFailure || (refreshFailure && reads > 1)) throw new Error('settings HTTP 503');
-      return Object.entries(stored).filter(([key]) => !hidden.includes(key)).map(([key, value]) => ({ key, value: stringify && typeof value === 'number' ? String(value) : value }));
+      return Object.entries(stored).filter(([key]) => !hidden.includes(key)).map(([key, value]) =>
+        key === 'koPassword' ? { key, hasPassword: reads > 1 ? postReceipt : receipt }
+        : { key, value: stringify && typeof value === 'number' ? String(value) : value });
     },
     settingValue: (rows, key) => rows.find((row) => row.key === key)?.value,
     KOSYNC_URL: 'http://sync.ybx.app/api/v1/crosspoint/kosync',
@@ -440,11 +442,11 @@ test('rotating a key preserves manual settings and does not imply matched book/a
 
 const restoreSource = extract("    const restoreButton = document.createElement('button');",
   '    // Reader-side off');
-async function restoreHost({ drop = null, savedModes = true, readError = false, deleteStatus = 200 } = {}) {
+async function restoreHost({ drop = null, savedModes = true, readError = false, deleteStatus = 200, cleared = false } = {}) {
   const backup = { koServerUrl: 'https://original.example/kosync', koUsername: 'old',
     ...(savedModes ? { koMatchMethod: 0, koSyncBehavior: 0 } : {}) };
   const stored = { koServerUrl: 'https://sync.example', koUsername: 'ybx',
-    koMatchMethod: 1, koSyncBehavior: 1, koSyncClippings: 1 };
+    koMatchMethod: 1, koSyncBehavior: 1, koSyncClippings: 1, koPassword: 'never_returned' };
   const messages = [], deletes = [], writes = [];
   const ctx = vm.createContext({
     document: { createElement: () => ({}) }, URLSearchParams, URL, Date,
@@ -458,7 +460,7 @@ async function restoreHost({ drop = null, savedModes = true, readError = false, 
       deletes.push(args); return { ok: deleteStatus === 200 };
     },
     readSettings: async () => { if (readError) throw Error('HTTP 503');
-      return Object.entries(stored).map(([key,value]) => ({key,value: typeof value === 'number' ? String(value) : value})); },
+      return Object.entries(stored).map(([key,value]) => key === 'koPassword' ? { key, hasPassword: cleared } : { key, value: typeof value === 'number' ? String(value) : value }); },
     writeSettings: async (values) => { writes.push(values); for (const [k,v] of Object.entries(values)) if(k !== drop) stored[k] = v; },
     syncValue: {}, disableSyncButton: {}, syncButton: {}, clipValue: {}, clippingButton: {},
     message: (...args) => messages.push(args),
@@ -491,6 +493,42 @@ test('restore only consumes old backup on visible readback; unknown result is re
   assert.equal(badDelete.ctx.button.hidden, false);
   assert.equal(badDelete.messages.at(-1)[1], 'err');
 });
+
+for (const name of ['koServerUrl', 'koUsername']) {
+  test('hidden source ' + name + ' is not a blank setting and cannot be backed up', async () => {
+    const host = syncScenario({ server: 'https://other.example/kosync', username: 'prior', hidden: [name] });
+    await host.context.syncButton.onclick();
+    assert.equal(host.writes.length + host.authCalls.length + host.saved.length, 0);
+    assert.equal(host.messages.at(-1)[1], 'err');
+  });
+}
+for (const synced of [true, false]) {
+  for (const postReceipt of [false, null]) {
+    test('masked password not reported present: no configured claim (' + [synced,postReceipt] + ')', async () => {
+      const host = syncScenario({ synced, postReceipt });
+      await host.context.syncButton.onclick();
+      assert.equal(host.messages.at(-1)[1], 'err');
+      assert.match(host.messages.at(-1)[0], /парол/);
+      assert.equal(getAuthCalls(host).length, 0);
+      assert.equal(host.writes.length, 1, 'never retry or roll back an unknown write');
+      assert.equal(host.authCalls.filter(c => c[0] === 'POST').length, 1);
+    });
+  }
+}
+test('missing masked-presence API blocks fresh setup before key mint', async () => {
+  const host = syncScenario({ synced: false, receipt: null });
+  await host.context.syncButton.onclick();
+  assert.equal(host.writes.length + host.authCalls.length + host.saved.length, 0);
+  assert.equal(host.messages.at(-1)[1], 'err');
+});
+for (const cleared of [true, null]) {
+  test('restore retains backup when reader cannot prove cleared password: ' + cleared, async () => {
+    const h = await restoreHost({ cleared });
+    assert.equal(h.messages.at(-1)[1], 'err');
+    assert.equal(h.deletes.length, 0);
+    assert.equal(h.ctx.button.hidden, false);
+  });
+}
 
 test('server refuses a token: show error despite saved URL and user', async () => {
   const host = syncScenario({ synced: false, authStatus: 401 });

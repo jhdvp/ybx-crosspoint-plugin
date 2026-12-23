@@ -7,6 +7,12 @@ of the selected endpoint, username, binary match mode and requested behavior.
 A partial write, missing field or failed readback is not a success. No automatic
 retry, second key mint, or automatic credential rollback is attempted.
 
+The old server and username must both be visible strings (a genuinely blank
+string is distinct from a missing field). The reader must explicitly report
+a stored password after writing and report it cleared after restoration. The
+only evidence used is the masked boolean, never the password itself. Missing
+or contradictory evidence is a reason to keep the backup.
+
 The JS can independently test the *issued* key against that endpoint, not the
 masked password stored by the reader. A key rotation deliberately preserves
 user-selected match/behavior; the status row flags a nonstandard configuration

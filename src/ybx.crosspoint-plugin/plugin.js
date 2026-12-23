@@ -482,6 +482,30 @@ CrossPoint.registerPlugin(async (container, api) => {
     if (!validKosyncBackup(value)) throw new Error('повреждена резервная копия KOSync');
     return value;
   };
+  const passwordPresence = (settings) => {
+    const rows = settings.filter((row) => row?.key === 'koPassword');
+    return rows.length === 1 && typeof rows[0].hasPassword === 'boolean' ? rows[0].hasPassword : null;
+  };
+  const requireVisibleAccount = (settings) => {
+    for (const name of ['koServerUrl', 'koUsername']) {
+      const rows = settings.filter((row) => row?.key === name);
+      if (rows.length !== 1 || typeof rows[0].value !== 'string') {
+        throw new Error('ридер не показывает параметр ' + name + '; прежние настройки оставлены без изменений');
+      }
+    }
+    if (passwordPresence(settings) === null) {
+      throw new Error('ридер не показывает, задан ли пароль KOSync; настройте его вручную');
+    }
+  };
+  const ensureKosyncBackup = async (snapshot) => {
+    const existing = await readKosyncBackup();
+    if (existing) return; // already validated; do not overwrite the earliest original
+    await writeJson(KOSYNC_PREVIOUS, snapshot);
+    const saved = await readKosyncBackup();
+    if (!saved || !Object.keys(snapshot).every((key) => saved[key] === snapshot[key])) {
+      throw new Error('не удалось подтвердить резервную копию прежних настроек');
+    }
+  };
   const requireProgressModes = (settings, afterWrite) => {
     for (const name of ['koMatchMethod', 'koSyncBehavior']) {
       const actual = progressEnum(settings, name);
@@ -494,6 +518,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   // Only a label for visible settings. It is not a reader/provider delivery receipt.
   const pluginSyncLabel = (settings) => {
     if (settingValue(settings, 'koUsername') !== 'ybx') return 'YBX · проверьте логин';
+    if (passwordPresence(settings) !== true) return 'YBX · проверьте пароль на ридере';
     if (progressEnum(settings, 'koMatchMethod') !== '1') return 'YBX · проверьте сопоставление книг';
     if (progressEnum(settings, 'koSyncBehavior') !== '1') return 'YBX · проверьте режим синхронизации';
     return 'YBX · через плагин';
@@ -506,6 +531,9 @@ CrossPoint.registerPlugin(async (container, api) => {
     const stored = await readSettings({ required: true });
     if (!pointsToYbx(stored) || settingValue(stored, 'koUsername') !== 'ybx') {
       throw new Error('ридер не сохранил адрес или пользователя YBX');
+    }
+    if (passwordPresence(stored) !== true) {
+      throw new Error('ридер не подтвердил наличие сохранённого пароля KOSync');
     }
     if (expectedUrl !== null && settingValue(stored, 'koServerUrl') !== expectedUrl) {
       throw new Error('ридер не сохранил выбранный адрес KOSync');
@@ -1937,6 +1965,9 @@ CrossPoint.registerPlugin(async (container, api) => {
         }
         await writeSettings(values);
         const actual = await readSettings({ required: true });
+        if (passwordPresence(actual) !== false) {
+          throw new Error('ридер не подтвердил очистку пароля; резервная копия сохранена');
+        }
         for (const name of ['koServerUrl', 'koUsername']) {
           if (settingValue(actual, name) !== values[name]) {
             throw new Error('ридер не подтвердил ' + name + '; резервная копия сохранена');
@@ -2039,8 +2070,9 @@ CrossPoint.registerPlugin(async (container, api) => {
         if (typeof api.relay !== 'function') {
           throw new Error('эта версия прошивки не поддерживает защищённые запросы плагина');
         }
-        const oldServer = settingValue(latest, 'koServerUrl') || '';
-        const oldUser = settingValue(latest, 'koUsername') || '';
+        requireVisibleAccount(latest);
+        const oldServer = settingValue(latest, 'koServerUrl');
+        const oldUser = settingValue(latest, 'koUsername');
         if (!window.confirm('Включить синхронизацию цитат YBX? Настройки KOSync на ридере будут заменены.')) {
           message('Включение цитат отменено.');
           return;
@@ -2061,8 +2093,8 @@ CrossPoint.registerPlugin(async (container, api) => {
         }
         // Save only readable non-secret values; GET /api/settings masks passwords.
         // An existing KOSync backup is the user's earliest original server.
-        if (!isClippingsUrl(oldServer) && !await readJson(KOSYNC_PREVIOUS)) {
-          await writeJson(KOSYNC_PREVIOUS, {
+        if (!isClippingsUrl(oldServer)) {
+          await ensureKosyncBackup({
             koServerUrl: oldServer, koUsername: oldUser,
             koMatchMethod: settingValue(latest, 'koMatchMethod'),
             koSyncBehavior: settingValue(latest, 'koSyncBehavior'),
@@ -2129,6 +2161,7 @@ CrossPoint.registerPlugin(async (container, api) => {
           message('Синхронизация цитат включена: сначала выключите её кнопкой ниже.', 'err');
           return;
         }
+        requireVisibleAccount(latest);
         if (pointsToYbx(latest) && settingValue(latest, 'koUsername') === 'ybx') {
           if (!window.confirm('Обновить ключ KOSync? Ключ на ридере будет заменён.')) {
             message('Обновление ключа отменено.');
@@ -2143,7 +2176,10 @@ CrossPoint.registerPlugin(async (container, api) => {
           syncValue.textContent = pluginSyncLabel(saved);
           disableSyncButton.hidden = false;
           syncButton.textContent = 'Обновить ключ KOSync';
-          message('Ключ обновлён. Проверьте синхронизацию позиции на ридере.', 'ok');
+          message(syncValue.textContent === 'YBX · через плагин'
+            ? 'Ключ обновлён. Проверьте синхронизацию позиции на ридере.'
+            : 'Ключ обновлён. Режимы не менялись: проверьте сопоставление книг и режим KOSync на ридере. '
+              + 'Для повторной настройки можно вернуть прежний KOSync.', 'ok');
           return;
         }
         let server = 'не указан';
@@ -2174,20 +2210,13 @@ CrossPoint.registerPlugin(async (container, api) => {
         // A retry after a partial settings write must not overwrite the original
         // backup with this attempt's intermediate state. A failed SD read is
         // not evidence of absence. Do not copy the password into this file.
-        const existing = await readKosyncBackup();
-        const snapshot = {
+        await ensureKosyncBackup({
           koServerUrl: configuredServer || '',
           koUsername: settingValue(latest, 'koUsername') || '',
           koMatchMethod: settingValue(latest, 'koMatchMethod'),
           koSyncBehavior: settingValue(latest, 'koSyncBehavior'),
           savedAt: new Date().toISOString(),
-        };
-        if (!existing) await writeJson(KOSYNC_PREVIOUS, snapshot);
-        const backup = await readKosyncBackup();
-        if (!validKosyncBackup(backup) || (!existing && !Object.keys(snapshot)
-          .every((name) => backup[name] === snapshot[name]))) {
-          throw new Error('не удалось подтвердить резервную копию прежних настроек');
-        }
+        });
         restoreButton.hidden = false;
         const key = await fetchKosyncKey();
         await writeSettings({

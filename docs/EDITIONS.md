@@ -5,13 +5,13 @@
 
 | | **YBX Stock** | **YBX Native** |
 | --- | --- | --- |
-| Исходник | `jhdvp/ybx-crosspoint-plugin` → `main/ybx.crosspoint-plugin/` | `jhdvp/ybx-crosspoint` → `sd-card/plugins/ybx/` |
-| Версия | **1.7.0** — стабильная | **1.9.1** — проверяемый кандидат PR #14 |
+| Исходник | `jhdvp/ybx-crosspoint-plugin` → `main/src/ybx.crosspoint-plugin/` | `jhdvp/ybx-crosspoint` → `sd-card/plugins/ybx/` |
+| Версия | **1.7.5** — YBX Installer | **1.9.1** — проверяемый кандидат PR #14 |
 | Прошивка | Официальный CrossPoint | Только кастомная YBX Reader |
 | Каталоги | Статические `browse.lists`, совместимые со штатным API | Подключённые провайдеры, «Все», «Все книги», вложенные серии и полки |
 | Дополнительные capabilities | Без `catalog.lists.auth`, `catalog.folders.json`, `stats.native.v1` и `ui.dashboard.v1` | Требует **оба**: `catalog.lists.auth` и `catalog.folders.json` |
 | Статистика и интерфейс | Веб-панель со смартфона | Собственные экраны, статистика, достижения, чтение/полка на ридере |
-| Выпуск | Релизы этого репозитория и Plugin Hub `catalog.json` из `main` | Состав YBX Reader, собственная сборка и тестирование |
+| Выпуск | [Стабильный тег для Plugin Hub](HUB_RELEASE.md) и индекс YBX | Состав YBX Reader, собственная сборка и тестирование |
 
 ## Строгие правила поддержки
 
@@ -39,7 +39,7 @@ python3 tools/validate_payload.py --help
 python3 tools/validate_payload.py --canonical <путь к каноническому плагину>
 python3 -m unittest discover -s tests -v
 node --test tests/*.mjs
-python3 tools/build_release_zip.py --output /tmp/YBX-1.7.0.zip
+python3 tools/build_release_zip.py --output /tmp/YBX-1.7.5.zip
 ```
 
 Для Native — отдельные CI, сборки X3/X4 и X4 Pro, QEMU и физическая приёмка.

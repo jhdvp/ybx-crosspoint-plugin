@@ -1,4 +1,6 @@
 """Checks for both generations of stock Plugin Hub: stale catalogue and refreshed index."""
+from test_hub_release import release_source
+
 import hashlib
 import json
 import re
@@ -18,14 +20,24 @@ def read_ref(ref, path):
 
 class CatalogCompatibility(unittest.TestCase):
     def test_cached_173_main_url_still_contains_original_seven_files(self):
-        self.assertEqual(json.loads((FROZEN / "manifest.json").read_text())["version"], "1.7.3")
+        # On the special release tag the Hub reads a copy of the newer payload;
+        # old mutable URLs still resolve against its reviewed main parent.
+        source = release_source(ROOT)
+        on_main_source = source == subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+        def legacy_bytes(name):
+            if on_main_source:
+                return (FROZEN / name).read_bytes()
+            return read_ref(source, f"ybx.crosspoint-plugin/{name}")
+        self.assertEqual(json.loads(legacy_bytes("manifest.json"))["version"], "1.7.3")
         self.assertEqual({p.name for p in FROZEN.iterdir()}, set(GOLD))
         self.assertEqual(len(GOLD), 7)
         for name, digest in GOLD.items():
             with self.subTest(file=name):
                 original = read_ref(OLD, f"ybx.crosspoint-plugin/{name}")
                 self.assertEqual(hashlib.sha256(original).hexdigest(), digest)
-                self.assertEqual((FROZEN / name).read_bytes(), original)
+                self.assertEqual(legacy_bytes(name), original)
     def test_advertised_index_binds_version_and_every_byte_to_one_git_commit(self):
         entry, = json.loads((ROOT / "catalog.json").read_text())["plugins"]
         match = re.fullmatch(re.escape(RAW) + r"([0-9a-f]{40})/((?:src/)?ybx\.crosspoint-plugin)/",entry["base"])

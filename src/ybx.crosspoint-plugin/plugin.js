@@ -1083,37 +1083,52 @@ CrossPoint.registerPlugin(async (container, api) => {
   // у которых уже есть прогресс, — а цель функции как раз та, которой на
   // ридере ещё нет. Карты грузятся по кнопке, чтобы не платить лишним
   // сетевым запросом за каждое открытие профиля.
-  const LITRES_SHELF_LIMIT = 20;
+  // The declared stride is ten on the server and firmware. One extra raw
+  // row is only a lookahead, never a card on the current page. The phone
+  // keeps at most one page per shelf loaded; no unbounded SD/relay request.
+  const LITRES_PAGE_SIZE = 10;
+  const LITRES_MAX_PAGE = 1000;
 
-  async function loadLitresShelf(path, subscription, listTitle, tokenValue) {
+  async function loadLitresShelf(path, subscription, listTitle, tokenValue, page, v) {
+    if (!Number.isInteger(page) || page < 1 || page > LITRES_MAX_PAGE) {
+      throw new Error(listTitle + ': неверная страница');
+    }
+    const query = '?page=' + page + '&limit=' + (LITRES_PAGE_SIZE + 1)
+      + '&page_size=' + LITRES_PAGE_SIZE + (v ? '&v=' + encodeURIComponent(v) : '');
     let data;
     try {
-      data = await relay(path, tokenValue);
+      data = await relay(path + query, tokenValue);
     } catch (error) {
       const reason = error?.status >= 100 ? 'HTTP ' + error.status
         : error instanceof SyntaxError ? 'неверный ответ сервера' : 'нет связи с YBX';
       throw new Error(listTitle + ': ' + reason);
     }
-    if (!data || !Array.isArray(data.items)) {
+    if (!data || !Array.isArray(data.items) || data.items.length > LITRES_PAGE_SIZE + 1) {
       throw new Error(listTitle + ': неверный ответ сервера');
     }
-    return data.items.filter((item) => item && litresArtId(item.id))
-      .slice(0, LITRES_SHELF_LIMIT).map((item) => ({
-        id: String(item.id), title: item.title, author: item.author,
-        subscription, provider: 'litres', list_title: listTitle,
-      }));
+    // Slice BEFORE filtering: a hidden/unsupported row still occupies its
+    // slot in the server's page. Otherwise the lookahead could be repeated.
+    return {
+      books: data.items.slice(0, LITRES_PAGE_SIZE)
+        .filter((item) => item && litresArtId(item.id)).map((item) => ({
+          id: String(item.id), title: item.title, author: item.author,
+          subscription, provider: 'litres', list_title: listTitle,
+        })),
+      hasNext: data.items.length > LITRES_PAGE_SIZE && page < LITRES_MAX_PAGE,
+    };
   }
 
   async function renderLitresLibrary() {
     if (typeof deviceApi.fetchToSd !== 'function' || !token || !token.access_token) return;
+    const bearer = token.access_token;
+    const active = () => token?.access_token === bearer;
     const v = await version();
+    if (!active()) return;
     // Без stock=1 сервер сообщает об ошибке вместо карточки-заглушки.
-    const query = '?page=1&limit=' + LITRES_SHELF_LIMIT + '&page_size=10'
-      + (v ? '&v=' + encodeURIComponent(v) : '');
     const shelves = [
-      { path: '/api/v1/crosspoint/litres/catalog' + query,
+      { path: '/api/v1/crosspoint/litres/catalog',
         subscription: false, title: 'ЛитРес — Купленные' },
-      { path: '/api/v1/crosspoint/litres/subscription' + query,
+      { path: '/api/v1/crosspoint/litres/subscription',
         subscription: true, title: 'ЛитРес — Подписка' },
     ];
     const wrap = section('ЛитРес — прямая загрузка');
@@ -1129,37 +1144,99 @@ CrossPoint.registerPlugin(async (container, api) => {
     holder.className = 'ybx-list';
     holder.style.marginTop = '10px';
     holder.hidden = true;
+
+    const makeShelf = (shelf) => {
+      const group = document.createElement('section');
+      const heading = document.createElement('h3');
+      heading.textContent = shelf.title;
+      const cards = document.createElement('div');
+      cards.className = 'ybx-list';
+      const feedback = document.createElement('p');
+      feedback.className = 'ybx-hint';
+      feedback.setAttribute('role', 'status');
+      const controls = document.createElement('div');
+      controls.className = 'ybx-actions';
+      const control = (label) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        return button;
+      };
+      const previous = control('Предыдущая страница');
+      const next = control('Следующая страница');
+      const retry = control('Повторить');
+      retry.hidden = true;
+      let page = 0;
+      let failedPage = 1;
+      let hasNext = false;
+      let busy = false;
+      const paint = () => {
+        previous.disabled = busy || page < 2;
+        next.disabled = busy || !hasNext;
+        retry.disabled = busy;
+      };
+      const show = async (target) => {
+        if (busy || !active()) return;
+        busy = true;
+        paint();
+        feedback.textContent = 'Загружаем страницу ' + target + '…';
+        try {
+          const result = await loadLitresShelf(shelf.path, shelf.subscription, shelf.title,
+            bearer, target, v);
+          if (!active()) return;
+          const rows = result.books.map((book) => {
+            const card = document.createElement('div');
+            card.className = 'ybx-book';
+            const b = document.createElement('b'); b.textContent = book.title || 'Без названия';
+            const author = document.createElement('span'); author.textContent = book.author || '';
+            const actions = document.createElement('div'); actions.className = 'ybx-actions';
+            const download = litresDownloadButton(book);
+            const click = download.onclick;
+            // Do not turn a stale page from the previous pairing into a
+            // download under a newly linked account.
+            download.onclick = () => active() ? click() : undefined;
+            actions.appendChild(download);
+            card.append(b, author, actions);
+            return card;
+          });
+          cards.replaceChildren();
+          rows.forEach((card) => cards.appendChild(card));
+          page = target;
+          hasNext = result.hasNext;
+          retry.hidden = true;
+          feedback.textContent = 'Страница ' + page + '.'
+            + (!rows.length ? ' На этой странице нет доступных книг.' : '');
+        } catch (error) {
+          if (!active()) return;
+          failedPage = target;
+          retry.hidden = false;
+          // Keep the previous complete page visible; the retry still names
+          // the failed target. A subscription error cannot erase purchases.
+          feedback.textContent = 'Не удалось загрузить страницу ' + target + ': ' + error.message
+            + (page ? '. Показана страница ' + page + '.' : '.');
+        } finally {
+          busy = false;
+          paint();
+        }
+      };
+      previous.onclick = () => page > 1 ? show(page - 1) : undefined;
+      next.onclick = () => hasNext ? show(page + 1) : undefined;
+      retry.onclick = () => show(failedPage);
+      controls.append(previous, next, retry);
+      group.append(heading, feedback, cards, controls);
+      paint();
+      holder.appendChild(group);
+      return show;
+    };
+
     load.onclick = async () => {
+      if (load.disabled || !active()) return;
       load.disabled = true;
-      load.textContent = 'Загружаем…';
-      try {
-        const lists = await Promise.all(shelves.map((shelf) =>
-          loadLitresShelf(shelf.path, shelf.subscription, shelf.title, token.access_token)));
-        const books = lists.flat();
-        holder.replaceChildren();
-        if (!books.length) {
-          const empty = document.createElement('p');
-          empty.className = 'ybx-hint';
-          empty.textContent = 'Нет книг ЛитРес в аккаунте.';
-          holder.appendChild(empty);
-        }
-        for (const book of books) {
-          const card = document.createElement('div');
-          card.className = 'ybx-book';
-          const b = document.createElement('b'); b.textContent = book.title || 'Без названия';
-          const author = document.createElement('span'); author.textContent = book.author || '';
-          const actions = document.createElement('div'); actions.className = 'ybx-actions';
-          actions.appendChild(litresDownloadButton(book));
-          card.append(b, author, actions);
-          holder.appendChild(card);
-        }
-        holder.hidden = false;
-        load.hidden = true;
-      } catch (error) {
-        message('Не удалось загрузить библиотеку ЛитРес: ' + error.message, 'err');
-        load.disabled = false;
-        load.textContent = 'Показать мои книги ЛитРес';
-      }
+      load.hidden = true;
+      holder.hidden = false;
+      // Each show handles its own error and retry, so only one page of each
+      // independent shelf travels over the relay on the first click.
+      await Promise.all(shelves.map((shelf) => makeShelf(shelf)(1)));
     };
     wrap.append(note, load, holder);
     profile.appendChild(wrap);

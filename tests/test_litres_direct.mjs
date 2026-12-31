@@ -93,8 +93,23 @@ function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDevic
   const messages = [];
   let tokenReads = 0;
   const answer = (url) => {
-    if (url.includes('/litres/catalog?')) return responses.catalog ?? { status: 200, body: '{"items":[]}' };
-    if (url.includes('/litres/subscription?')) return responses.subscription ?? { status: 200, body: '{"items":[]}' };
+    if (url.includes('/litres/catalog?') || url.includes('/litres/subscription?')) {
+      // Match the exact catalogue contract: HTTP query bounds + explicit stride.
+      // An impossible request must not be mocked as a successful provider page.
+      const params = new URL(url).searchParams;
+      const limit = Number(params.get('limit'));
+      const size = Number(params.get('page_size'));
+      const page = Number(params.get('page'));
+      if (!Number.isInteger(limit) || limit < 2 || limit > 17 ||
+          !Number.isInteger(size) || size < 1 || size > 16 ||
+          !Number.isInteger(page) || page < 1 || page > 1000) {
+        return { status: 422, body: '{}' };
+      }
+      if (limit !== size && limit !== size + 1) return { status: 400, body: '{}' };
+      const key = url.includes('/litres/catalog?') ? 'catalog' : 'subscription';
+      const response = responses[key] ?? { status: 200, body: '{"items":[]}' };
+      return typeof response === 'function' ? response({ page, limit, size }) : response;
+    }
     if (url.includes(SESSION_PATH)) return responses.session ?? { status: 200, body: sessionBody() };
     if (url.includes('/files/grouped')) return responses.grouped ?? { status: 200, body: groupedFiles };
     if (url.includes('/arts/')) return responses.files ?? { status: 200, body: purchasedFiles };
@@ -151,7 +166,13 @@ function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDevic
     get net() { return net(); },
     get writes() { return calls.filter((call) => call.kind === 'write'); },
     byHost: (host) => net().filter((call) => hostOf(call) === host),
-    litres: context.exposed };
+    setToken: (value) => { context.token = value; }, litres: context.exposed };
+}
+
+function shelfOf(holder, index) {
+  const [heading, feedback, cards, controls] = holder.children[index].children;
+  const [previous, next, retry] = controls.children;
+  return { heading, feedback, cards, previous, next, retry };
 }
 
 const sidecarBody = (write) => JSON.parse(Buffer.from(write.content, 'base64').toString('utf8'));
@@ -324,7 +345,7 @@ test('a failed or unconfirmed binding is visible by the clicked download button;
     await h.litres.renderLibrary();
     const [, load, holder] = h.profile.children[0].children;
     await load.onclick();
-    const actions = holder.children[0].children[2];
+    const actions = shelfOf(holder, 1).cards.children[0].children[2];
     const button = actions.children[0];
     await button.onclick();
     assert.equal(h.messages.at(-1)[1], 'warn', 'partial success has its own state');
@@ -345,7 +366,7 @@ test('only an explicit repeated click runs another transfer; same-file confirmed
   await h.litres.renderLibrary();
   const [, load, holder] = h.profile.children[0].children;
   await load.onclick();
-  const actions = holder.children[0].children[2];
+  const actions = shelfOf(holder, 0).cards.children[0].children[2];
   const button = actions.children[0];
   await button.onclick();
   await button.onclick();
@@ -522,13 +543,19 @@ test('the server fallback accepts a complete 2xx write without a byte count', as
   assert.equal((await zeroStr.litres.server(BOOK, { token: ACCESS, device: DEVICE })).ok, false);
 });
 
-test('the LitRes panel distinguishes an empty shelf from HTTP and network errors', async () => {
+test('the LitRes panel distinguishes empty, unavailable and a successful sibling shelf', async () => {
   const empty = harness();
   await empty.litres.renderLibrary();
   const [, load, holder] = empty.profile.children[0].children;
   assert.equal(empty.calls.length, 0);
   await load.onclick();
-  assert.equal(holder.children[0].textContent, 'Нет книг ЛитРес в аккаунте.');
+  for (const index of [0, 1]) {
+    const shelf = shelfOf(holder, index);
+    assert.match(shelf.feedback.textContent, /нет доступных книг/i);
+    assert.equal(shelf.cards.children.length, 0);
+    assert.equal(shelf.next.disabled, true);
+    assert.equal(shelf.retry.hidden, true);
+  }
   assert.equal(holder.hidden, false);
   assert.equal(load.hidden, true);
 
@@ -538,42 +565,78 @@ test('the LitRes panel distinguishes an empty shelf from HTTP and network errors
     [new Error('relay failed'), 'нет связи с YBX'],
     [{ status: 200, body: '{}' }, 'неверный ответ сервера'],
   ]) {
-    const h = harness({ responses: { catalog } });
+    const responses = { catalog, subscription: { status: 200, body: JSON.stringify({ items: [BOOK] }) } };
+    const h = harness({ responses });
     await h.litres.renderLibrary();
-    const [, retry, results] = h.profile.children[0].children;
-    await retry.onclick();
-    assert.deepEqual(h.messages.at(-1), [
-      'Не удалось загрузить библиотеку ЛитРес: ЛитРес — Купленные: ' + reason, 'err',
-    ]);
-    assert.equal(results.children.length, 0);
-    assert.equal(results.hidden, true);
-    assert.equal(retry.disabled, false);
-    assert.equal(retry.textContent, 'Показать мои книги ЛитРес');
+    const [, button, results] = h.profile.children[0].children;
+    await button.onclick();
+    const bad = shelfOf(results, 0);
+    const good = shelfOf(results, 1);
+    assert.match(bad.feedback.textContent, new RegExp(reason));
+    assert.equal(bad.cards.children.length, 0);
+    assert.equal(bad.retry.hidden, false);
+    assert.equal(good.cards.children.length, 1, 'a successful sibling is still visible');
+    assert.equal(results.hidden, false);
+    responses.catalog = { status: 200, body: JSON.stringify({ items: [BOOK] }) };
+    await bad.retry.onclick();
+    assert.equal(bad.cards.children.length, 1);
+    assert.equal(bad.retry.hidden, true);
+    assert.equal(h.net.filter(c => c.url.includes('/litres/subscription?')).length, 1);
   }
 });
 
-test('the LitRes panel caps both shelves and downloads a subscription card', async () => {
-  const shelf = (start) => ({ status: 200, body: JSON.stringify({ items: [
-    { id: 'ybx-connect-litres' },
-    ...Array.from({ length: 25 }, (_, index) => ({
-      id: 'litres--' + (start + index), title: 'Книга ' + (start + index),
-    })),
-  ] }) });
-  const h = harness({ responses: { catalog: shelf(100), subscription: shelf(200) } });
-  const list = await h.litres.loadShelf('/api/v1/crosspoint/litres/subscription?page=1',
-    true, 'ЛитРес — Подписка', ACCESS);
-  assert.equal(list.length, 20);
-  assert.equal(list[0].id, 'litres--200');
-  assert.equal(list[0].subscription, true);
+test('direct catalogue uses valid explicit stride and shows >32 books without a duplicated lookahead', async () => {
+  const fixture = (start, count, hideFirst = false) => {
+    const rows = [
+      ...(hideFirst ? [{ id: 'hidden-nonbook' }] : []),
+      ...Array.from({ length: count }, (_, index) => ({
+        id: 'litres--' + (start + index), title: 'Книга ' + (start + index),
+      })),
+    ];
+    return ({ page, limit, size }) => {
+      assert.equal(limit, 11);
+      assert.equal(size, 10);
+      return { status: 200, body: JSON.stringify({
+        items: rows.slice((page - 1) * size, (page - 1) * size + limit),
+      }) };
+    };
+  };
+  const h = harness({ responses: { catalog: fixture(100, 36, true), subscription: fixture(200, 15) } });
+  const first = await h.litres.loadShelf('/api/v1/crosspoint/litres/subscription',
+    true, 'ЛитРес — Подписка', ACCESS, 1, '1.7.5');
+  assert.equal(first.books.length, 10);
+  assert.equal(first.hasNext, true);
+  assert.equal(first.books[0].id, 'litres--200');
+  assert.equal(first.books[0].subscription, true);
 
   await h.litres.renderLibrary();
   const [, load, holder] = h.profile.children[0].children;
   await load.onclick();
-  assert.equal(holder.children.length, 40);
-  assert.equal(holder.children[0].children[0].textContent, 'Книга 100');
-  assert.equal(holder.children[39].children[0].textContent, 'Книга 219');
+  const bought = shelfOf(holder, 0);
+  const subs = shelfOf(holder, 1);
+  assert.equal(bought.cards.children.length, 9);
+  assert.equal(subs.cards.children.length, 10);
+  assert.equal(bought.previous.disabled, true);
+  assert.equal(bought.next.disabled, false);
+  const titles = () => bought.cards.children.map(card => card.children[0].textContent);
+  const seen = titles();
+  for (let page = 2; page <= 4; page++) {
+    await bought.next.onclick();
+    seen.push(...titles());
+    assert.match(bought.feedback.textContent, new RegExp('Страница ' + page));
+    assert.ok(bought.cards.children.length <= 10);
+  }
+  assert.deepEqual(seen, Array.from({ length: 36 }, (_, i) => 'Книга ' + (100 + i)));
+  assert.equal(new Set(seen).size, 36);
+  assert.equal(bought.next.disabled, true);
+  assert.equal(subs.cards.children[0].children[0].textContent, 'Книга 200');
+  await bought.previous.onclick();
+  assert.equal(titles()[0], 'Книга 119');
+  assert.equal(bought.next.disabled, false);
+  assert.deepEqual(h.net.filter(c => c.url.includes('/litres/catalog?'))
+    .map(c => Number(new URL(c.url).searchParams.get('page'))), [1, 2, 3, 4, 3]);
 
-  const button = holder.children[20].children[2].children[0];
+  const button = subs.cards.children[0].children[2].children[0];
   const caption = button.textContent;
   const download = button.onclick();
   assert.equal(button.disabled, true);
@@ -583,6 +646,79 @@ test('the LitRes panel caps both shelves and downloads a subscription card', asy
   assert.equal(h.messages.at(-1)[1], 'ok');
   assert.ok(h.calls.some(({ url }) => url.endsWith('/arts/200/files/grouped')));
   assert.equal(h.tokenReads, 0);
+});
+
+test('a failed next page keeps the previous complete page and retries its own target', async () => {
+  let fail = true;
+  const h = harness({ responses: { catalog: ({ page }) => {
+    if (page === 2 && fail) return { status: 503, body: '{}' };
+    return { status: 200, body: JSON.stringify({ items: Array.from(
+      { length: page === 1 ? 11 : 1 }, (_, i) => ({ id: 'litres--' + (page * 100 + i) })),
+    }) };
+  } } });
+  await h.litres.renderLibrary();
+  const [, load, holder] = h.profile.children[0].children;
+  await load.onclick();
+  const shelf = shelfOf(holder, 0);
+  const original = shelf.cards.children.slice();
+  await shelf.next.onclick();
+  assert.deepEqual(shelf.cards.children, original);
+  assert.match(shelf.feedback.textContent, /HTTP 503/);
+  assert.match(shelf.feedback.textContent, /Показана страница 1/);
+  assert.equal(shelf.retry.hidden, false);
+  fail = false;
+  await shelf.retry.onclick();
+  assert.equal(shelf.cards.children.length, 1);
+  assert.match(shelf.feedback.textContent, /Страница 2/);
+  assert.equal(shelf.retry.hidden, true);
+  assert.deepEqual(h.net.filter(c => c.url.includes('/litres/catalog?'))
+    .map(c => Number(new URL(c.url).searchParams.get('page'))), [1, 2, 2]);
+});
+
+test('late shelf response after account change cannot be rendered or retried with a new token', async () => {
+  let release;
+  const h = harness({ responses: { catalog: () => new Promise(resolve => { release = resolve; }) } });
+  await h.litres.renderLibrary();
+  const [, load, holder] = h.profile.children[0].children;
+  const loading = load.onclick();
+  const shelf = shelfOf(holder, 0);
+  assert.match(shelf.feedback.textContent, /Загружаем/);
+  assert.equal(shelf.next.disabled, true);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(typeof release, 'function');
+  h.setToken({ access_token: 'cp_other_fixture' });
+  release({ status: 200, body: JSON.stringify({ items: [BOOK] }) });
+  await loading;
+  assert.equal(shelf.cards.children.length, 0);
+  const before = h.net.length;
+  await shelf.retry.onclick();
+  assert.equal(h.net.length, before);
+});
+
+test('already rendered cards cannot download under a changed account', async () => {
+  const h = harness({ responses: { catalog: { status: 200, body: JSON.stringify({ items: [BOOK] }) } } });
+  await h.litres.renderLibrary();
+  const [, load, holder] = h.profile.children[0].children;
+  await load.onclick();
+  const button = shelfOf(holder, 0).cards.children[0].children[2].children[0];
+  h.setToken({ access_token: 'cp_other_fixture' });
+  const before = h.net.length;
+  await button.onclick();
+  assert.equal(h.net.length, before);
+});
+
+test('oversized page fails closed instead of creating arbitrarily many cards', async () => {
+  const h = harness({ responses: { catalog: { status: 200, body: JSON.stringify({
+    items: Array.from({ length: 12 }, (_, i) => ({ id: 'litres--' + (100 + i) })),
+  }) } } });
+  await h.litres.renderLibrary();
+  const [, load, holder] = h.profile.children[0].children;
+  await load.onclick();
+  const shelf = shelfOf(holder, 0);
+  assert.match(shelf.feedback.textContent, /неверный ответ сервера/);
+  assert.equal(shelf.cards.children.length, 0);
+  assert.equal(shelf.retry.hidden, false);
 });
 
 test('one shelf answer is enough: no second file is fetched after a refusal', async () => {

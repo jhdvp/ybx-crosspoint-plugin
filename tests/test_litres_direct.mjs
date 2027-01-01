@@ -604,7 +604,7 @@ test('direct catalogue uses valid explicit stride and shows >32 books without a 
   };
   const h = harness({ responses: { catalog: fixture(100, 36, true), subscription: fixture(200, 15) } });
   const first = await h.litres.loadShelf('/api/v1/crosspoint/litres/subscription',
-    true, 'ЛитРес — Подписка', ACCESS, 1, '1.7.5');
+    true, 'ЛитРес — Подписка', ACCESS, 1, '1.7.6');
   assert.equal(first.books.length, 10);
   assert.equal(first.hasNext, true);
   assert.equal(first.books[0].id, 'litres--200');
@@ -798,7 +798,7 @@ test('delayed version read must not append a LitRes panel after profile navigati
   h.litres.replaceProfile();
   const book = element();
   h.profile.appendChild(book);
-  finish('1.7.5');
+  finish('1.7.6');
   await mounting;
   assert.deepEqual(h.profile.children, [book]);
   assert.equal(h.net.length, 0);
@@ -873,7 +873,7 @@ test('late denial during replacement version read is carried into current panel'
   const responses = { catalog: fullLitresPage(100) };
   let holdVersion = false, finishVersion;
   const h = harness({ responses, version: () => holdVersion
-    ? new Promise(resolve => { finishVersion = resolve; }) : Promise.resolve('1.7.5') });
+    ? new Promise(resolve => { finishVersion = resolve; }) : Promise.resolve('1.7.6') });
   await h.litres.renderLibrary();
   const [, oldLoad, oldHolder] = h.profile.children[0].children;
   await oldLoad.onclick();
@@ -888,7 +888,7 @@ test('late denial during replacement version read is carried into current panel'
   const pending = h.litres.renderLibrary();
   finish({ status: 409, body: '{}' });
   await late;
-  finishVersion('1.7.5');
+  finishVersion('1.7.6');
   await pending;
   const [note, load, holder] = h.profile.children[0].children;
   assert.match(note.textContent, /HTTP 409/);
@@ -1091,5 +1091,5 @@ test('the module ships no console logging, uses Bearer on the session route, and
   assert.ok(litres.includes('writeLitresSidecar') && litres.includes("api.writeFile(dest + '.meta.json'"));
   assert.doesNotMatch(litres, /writeJson|config\.json|TOKEN_PATH|pluginFile/);
   assert.equal(JSON.parse(readFileSync('src/ybx.crosspoint-plugin/device.json', 'utf8'))
-    .download.url, 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.5');
+    .download.url, 'https://my.ybx.app/api/v1/crosspoint/books/{id}/download?v=1.7.6');
 });

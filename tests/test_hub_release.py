@@ -44,7 +44,7 @@ class HubReleaseTests(unittest.TestCase):
     def test_wrong_version_and_mutable_source_rejected_without_zip(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "bad.zip"
-            for source, version in (("main", "1.7.5"), (release_source(ROOT), "999.0.0")):
+            for source, version in (("main", "1.7.6"), (release_source(ROOT), "999.0.0")):
                 with self.subTest(source=source, version=version), self.assertRaises(ValueError):
                     prepare(ROOT, source, version, out)
                 self.assertFalse(out.exists())

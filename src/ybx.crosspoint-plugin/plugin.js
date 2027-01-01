@@ -1101,7 +1101,19 @@ CrossPoint.registerPlugin(async (container, api) => {
     } catch (error) {
       const reason = error?.status >= 100 ? 'HTTP ' + error.status
         : error instanceof SyntaxError ? 'неверный ответ сервера' : 'нет связи с YBX';
-      throw new Error(listTitle + ': ' + reason);
+      const failure = new Error(listTitle + ': ' + reason);
+      // A server-confirmed access change is not a transient paging error.
+      // Inactive subscription is shelf-local. A missing source, expired device
+      // or changed session invalidates both lists, even on an unchanged bearer.
+      if (error?.status === 401 || error?.status === 409
+        || (error?.status === 404 && error.detail === 'Unknown source')) {
+        failure.accessChange = 'source';
+      } else if (error?.status === 403 || error?.status === 404) {
+        // Includes "No active LitRes subscription". An unclassified denial or
+        // missing resource does not invalidate a separately successful shelf.
+        failure.accessChange = 'shelf';
+      }
+      throw failure;
     }
     if (!data || !Array.isArray(data.items) || data.items.length > LITRES_PAGE_SIZE + 1) {
       throw new Error(listTitle + ': неверный ответ сервера');
@@ -1145,7 +1157,12 @@ CrossPoint.registerPlugin(async (container, api) => {
     holder.style.marginTop = '10px';
     holder.hidden = true;
 
+    const introduction = note.textContent;
+    let generation = 0;
     const makeShelf = (shelf) => {
+      const current = generation;
+      const live = () => current === generation && active();
+      let batch = null;
       const group = document.createElement('section');
       const heading = document.createElement('h3');
       heading.textContent = shelf.title;
@@ -1176,14 +1193,15 @@ CrossPoint.registerPlugin(async (container, api) => {
         retry.disabled = busy;
       };
       const show = async (target) => {
-        if (busy || !active()) return;
+        if (busy || !live()) return;
         busy = true;
         paint();
         feedback.textContent = 'Загружаем страницу ' + target + '…';
         try {
           const result = await loadLitresShelf(shelf.path, shelf.subscription, shelf.title,
             bearer, target, v);
-          if (!active()) return;
+          if (!live()) return;
+          const ready = {};
           const rows = result.books.map((book) => {
             const card = document.createElement('div');
             card.className = 'ybx-book';
@@ -1194,11 +1212,12 @@ CrossPoint.registerPlugin(async (container, api) => {
             const click = download.onclick;
             // Do not turn a stale page from the previous pairing into a
             // download under a newly linked account.
-            download.onclick = () => active() ? click() : undefined;
+            download.onclick = () => live() && ready === batch ? click() : undefined;
             actions.appendChild(download);
             card.append(b, author, actions);
             return card;
           });
+          batch = ready;
           cards.replaceChildren();
           rows.forEach((card) => cards.appendChild(card));
           page = target;
@@ -1207,8 +1226,23 @@ CrossPoint.registerPlugin(async (container, api) => {
           feedback.textContent = 'Страница ' + page + '.'
             + (!rows.length ? ' На этой странице нет доступных книг.' : '');
         } catch (error) {
-          if (!active()) return;
-          failedPage = target;
+          if (!live()) return;
+          if (error.accessChange === 'source') {
+            generation += 1; // also fence in-flight sibling results and old buttons
+            holder.replaceChildren();
+            holder.hidden = true;
+            note.textContent = error.message + '. Проверьте подключение и откройте полки заново.';
+            load.hidden = false;
+            load.disabled = false;
+            return;
+          }
+          if (error.accessChange === 'shelf') {
+            batch = null;
+            cards.replaceChildren();
+            page = 0;
+            hasNext = false;
+          }
+          failedPage = error.accessChange === 'shelf' ? 1 : target;
           retry.hidden = false;
           // Keep the previous complete page visible; the retry still names
           // the failed target. A subscription error cannot erase purchases.
@@ -1231,6 +1265,7 @@ CrossPoint.registerPlugin(async (container, api) => {
 
     load.onclick = async () => {
       if (load.disabled || !active()) return;
+      note.textContent = introduction;
       load.disabled = true;
       load.hidden = true;
       holder.hidden = false;

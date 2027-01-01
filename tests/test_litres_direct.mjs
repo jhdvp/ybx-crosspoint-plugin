@@ -560,8 +560,8 @@ test('the LitRes panel distinguishes empty, unavailable and a successful sibling
   assert.equal(load.hidden, true);
 
   for (const [catalog, reason] of [
-    [{ status: 401, body: '{}' }, 'HTTP 401'],
-    [{ status: 404, body: '{}' }, 'HTTP 404'],
+    [{ status: 502, body: '{}' }, 'HTTP 502'],
+    [{ status: 503, body: '{}' }, 'HTTP 503'],
     [new Error('relay failed'), 'нет связи с YBX'],
     [{ status: 200, body: '{}' }, 'неверный ответ сервера'],
   ]) {
@@ -707,6 +707,86 @@ test('already rendered cards cannot download under a changed account', async () 
   await button.onclick();
   assert.equal(h.net.length, before);
 });
+
+
+const fullLitresPage = (start) => ({ status: 200, body: JSON.stringify({ items:
+  Array.from({ length: 11 }, (_, i) => ({ id: 'litres--' + (start + i), title: 'Книга ' + (start + i) })),
+}) });
+
+for (const [which, status, detail] of [
+  ['catalog', 401, 'Expired pairing'],
+  ['catalog', 404, 'Unknown source'], ['subscription', 404, 'Unknown source'],
+  ['catalog', 409, 'Подключите ЛитРес заново в кабинете YBX'],
+]) {
+  test('confirmed access change clears both shelf pages until explicit reload: ' + which + ' ' + status, async () => {
+    const responses = { catalog: fullLitresPage(100), subscription: fullLitresPage(200) };
+    const h = harness({ responses });
+    await h.litres.renderLibrary();
+    const [note, load, holder] = h.profile.children[0].children;
+    await load.onclick();
+    const affected = shelfOf(holder, which === 'catalog' ? 0 : 1);
+    const sibling = shelfOf(holder, which === 'catalog' ? 1 : 0);
+    const oldDownload = sibling.cards.children[0].children[2].children[0];
+    const other = which === 'catalog' ? 'subscription' : 'catalog';
+    let finish;
+    responses[other] = () => new Promise(resolve => { finish = resolve; });
+    const inFlight = sibling.next.onclick();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(typeof finish, 'function');
+    responses[which] = { status, body: JSON.stringify({ detail }) };
+    await affected.next.onclick();
+    finish(fullLitresPage(300));
+    await inFlight;
+    assert.equal(holder.hidden, true);
+    assert.equal(holder.children.length, 0);
+    assert.equal(load.disabled, false);
+    assert.equal(load.hidden, false);
+    assert.match(note.textContent, new RegExp('HTTP ' + status));
+    const requests = h.net.length;
+    await oldDownload.onclick();
+    await affected.retry.onclick();
+    await sibling.next.onclick();
+    assert.equal(h.net.length, requests, 'retired controls never issue a request');
+    responses.catalog = fullLitresPage(500);
+    responses.subscription = fullLitresPage(600);
+    await load.onclick();
+    assert.equal(holder.children.length, 2);
+    assert.equal(shelfOf(holder, 0).cards.children[0].children[0].textContent, 'Книга 500');
+    assert.equal(shelfOf(holder, 1).cards.children[0].children[0].textContent, 'Книга 600');
+    assert.deepEqual(h.net.slice(-2).map(c => new URL(c.url).searchParams.get('page')), ['1', '1']);
+    await oldDownload.onclick();
+    assert.equal(h.net.length, requests + 2, 'old generation stays retired after recovery');
+  });
+}
+
+for (const [status, detail] of [[404, 'No active LitRes subscription'], [404, 'Not Found'], [403, 'Forbidden']]) {
+  test('shelf-local refusal clears only that list and restarts it from page one: ' + detail, async () => {
+    const responses = { catalog: fullLitresPage(100), subscription: fullLitresPage(200) };
+    const h = harness({ responses });
+    await h.litres.renderLibrary();
+    const [, load, holder] = h.profile.children[0].children;
+    await load.onclick();
+    const bought = shelfOf(holder, 0), subs = shelfOf(holder, 1);
+    const oldDownload = subs.cards.children[0].children[2].children[0];
+    const boughtCards = bought.cards.children.slice();
+    responses.subscription = { status, body: JSON.stringify({ detail }) };
+    await subs.next.onclick();
+    assert.equal(subs.cards.children.length, 0);
+    assert.equal(subs.next.disabled, true);
+    assert.equal(subs.previous.disabled, true);
+    assert.equal(subs.retry.hidden, false);
+    assert.deepEqual(bought.cards.children, boughtCards);
+    const requests = h.net.length;
+    await oldDownload.onclick();
+    assert.equal(h.net.length, requests);
+    responses.subscription = fullLitresPage(700);
+    await subs.retry.onclick();
+    assert.equal(h.net.length, requests + 1);
+    assert.match(h.net.at(-1).url, /subscription\?page=1&/);
+    assert.equal(subs.cards.children[0].children[0].textContent, 'Книга 700');
+  });
+}
 
 test('oversized page fails closed instead of creating arbitrarily many cards', async () => {
   const h = harness({ responses: { catalog: { status: 200, body: JSON.stringify({

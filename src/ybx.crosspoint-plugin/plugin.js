@@ -916,7 +916,7 @@ CrossPoint.registerPlugin(async (container, api) => {
 
   function renderProfile(summary, calendar, achievements) {
     lastProfile = { summary, calendar, achievements };
-    profile.replaceChildren();
+    replaceProfileContents();
     renderStats(summary, calendar);
     renderAchievements(achievements);
     renderLitresLibrary().catch(() => {
@@ -943,7 +943,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   };
 
   function renderBookCard(detail, bookId) {
-    profile.replaceChildren();
+    replaceProfileContents();
     const back = document.createElement('button');
     back.type = 'button';
     back.className = 'ybx-back';
@@ -1011,7 +1011,7 @@ CrossPoint.registerPlugin(async (container, api) => {
 
   async function showBookCard(bookId) {
     if (!token) return;
-    profile.replaceChildren();
+    replaceProfileContents();
     const note = document.createElement('p');
     note.className = 'ybx-hint';
     note.style.marginTop = '0';
@@ -1089,6 +1089,16 @@ CrossPoint.registerPlugin(async (container, api) => {
   const LITRES_PAGE_SIZE = 10;
   const LITRES_MAX_PAGE = 1000;
 
+  // Navigation and a fresh profile render both retire the previous LitRes
+  // view, even when the device bearer did not change.
+  let litresViewGeneration = 0;
+  let litresLibraryView = null;
+  const replaceProfileContents = () => {
+    litresViewGeneration += 1;
+    litresLibraryView = null;
+    profile.replaceChildren();
+  };
+
   async function loadLitresShelf(path, subscription, listTitle, tokenValue, page, v) {
     if (!Number.isInteger(page) || page < 1 || page > LITRES_MAX_PAGE) {
       throw new Error(listTitle + ': неверная страница');
@@ -1133,7 +1143,10 @@ CrossPoint.registerPlugin(async (container, api) => {
   async function renderLitresLibrary() {
     if (typeof deviceApi.fetchToSd !== 'function' || !token || !token.access_token) return;
     const bearer = token.access_token;
-    const active = () => token?.access_token === bearer;
+    const view = { generation: ++litresViewGeneration, bearer, invalidate: null, blocked: null };
+    litresLibraryView = view;
+    const paired = () => token?.access_token === bearer;
+    const active = () => paired() && litresLibraryView === view && litresViewGeneration === view.generation;
     const v = await version();
     if (!active()) return;
     // Без stock=1 сервер сообщает об ошибке вместо карточки-заглушки.
@@ -1159,9 +1172,20 @@ CrossPoint.registerPlugin(async (container, api) => {
 
     const introduction = note.textContent;
     let generation = 0;
+    const mounted = () => active() && profile.contains(wrap);
+    const invalidate = (error) => {
+      generation += 1;
+      holder.replaceChildren();
+      holder.hidden = true;
+      note.textContent = error.message + '. Проверьте подключение и откройте полки заново.';
+      load.hidden = false;
+      load.disabled = false;
+    };
+    view.invalidate = invalidate;
+
     const makeShelf = (shelf) => {
       const current = generation;
-      const live = () => current === generation && active();
+      const live = () => current === generation && mounted();
       let batch = null;
       const group = document.createElement('section');
       const heading = document.createElement('h3');
@@ -1226,16 +1250,19 @@ CrossPoint.registerPlugin(async (container, api) => {
           feedback.textContent = 'Страница ' + page + '.'
             + (!rows.length ? ' На этой странице нет доступных книг.' : '');
         } catch (error) {
-          if (!live()) return;
-          if (error.accessChange === 'source') {
-            generation += 1; // also fence in-flight sibling results and old buttons
-            holder.replaceChildren();
-            holder.hidden = true;
-            note.textContent = error.message + '. Проверьте подключение и откройте полки заново.';
-            load.hidden = false;
-            load.disabled = false;
+          // An authoritative loss of access may arrive from a replaced
+          // view. Retire only the current LitRes view with the same bearer;
+          // stale successes and failures for a different bearer are ignored.
+          if (error.accessChange === 'source' && current === generation && paired()) {
+            const latest = litresLibraryView;
+            if (latest !== view) generation += 1;
+            if (latest?.bearer === bearer) {
+              latest.blocked = error;
+              latest.invalidate?.(error);
+            }
             return;
           }
+          if (!live()) return;
           if (error.accessChange === 'shelf') {
             batch = null;
             cards.replaceChildren();
@@ -1264,7 +1291,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     };
 
     load.onclick = async () => {
-      if (load.disabled || !active()) return;
+      if (load.disabled || !mounted()) return;
+      view.blocked = null;
       note.textContent = introduction;
       load.disabled = true;
       load.hidden = true;
@@ -1275,6 +1303,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     };
     wrap.append(note, load, holder);
     profile.appendChild(wrap);
+    // A previous view could report a 401/409 while version() was pending.
+    if (view.blocked) invalidate(view.blocked);
   }
 
   // ── Прямая загрузка ЛитРес ──────────────────────────────────────────────
@@ -3091,7 +3121,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   function renderSignedOut() {
     // Состояние «ещё раз, чтобы перезаписать» живёт до отвязки или перезагрузки.
     statsArmed = false;
-    profile.replaceChildren();
+    replaceProfileContents();
     settingsWrap.replaceChildren();
     // Выбор сервера нужен и без привязки: недоступный основной мешает
     // именно первым шагам, поэтому управление не прячется за токеном.

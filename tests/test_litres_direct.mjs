@@ -33,7 +33,7 @@ globalThis.exposed = {
   url: litresDownloadUrl, path: litresSdPath, direct: litresDirectDownload,
   server: ybxServerDownload, art: litresArtId, shelf: litresShelfHint,
   isLitresUrl, sidecar: writeLitresSidecar, download: downloadLitresBook,
-  loadShelf: loadLitresShelf, renderLibrary: renderLitresLibrary,
+  loadShelf: loadLitresShelf, renderLibrary: renderLitresLibrary, replaceProfile: replaceProfileContents,
   choose: mirrorRequest.choice,
 };`;
 
@@ -82,11 +82,12 @@ function element() {
     setAttribute(k, v) { this[k] = v; },
     append(...children) { this.children.push(...children); },
     replaceChildren() { this.children.length = 0; },
+    contains(node) { return this === node || this.children.some(child => child.contains(node)); },
   };
 }
 
 function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDeviceThrows = false,
-  pluginToken = CREDS } = {}) {
+  pluginToken = CREDS, version = async () => '1.7.3' } = {}) {
   const calls = [];
   const actions = {};
   const profile = element();
@@ -142,7 +143,7 @@ function harness({ responses = {}, choose = 'auto', fetchToSd = true, sleepDevic
     Boolean, Math, Promise, profile, section: element,
     document: { createElement: element },
     message: (...args) => messages.push(args),
-    version: async () => '1.7.3',
+    version,
     btoa: globalThis.btoa, TextEncoder: globalThis.TextEncoder,
     token: pluginToken ? { access_token: pluginToken.access_token } : null,
     readSleepDevice: async () => {
@@ -787,6 +788,116 @@ for (const [status, detail] of [[404, 'No active LitRes subscription'], [404, 'N
     assert.equal(subs.cards.children[0].children[0].textContent, 'Книга 700');
   });
 }
+
+
+test('delayed version read must not append a LitRes panel after profile navigation', async () => {
+  let finish;
+  const h = harness({ version: () => new Promise(resolve => { finish = resolve; }) });
+  const mounting = h.litres.renderLibrary();
+  assert.equal(typeof finish, 'function');
+  h.litres.replaceProfile();
+  const book = element();
+  h.profile.appendChild(book);
+  finish('1.7.5');
+  await mounting;
+  assert.deepEqual(h.profile.children, [book]);
+  assert.equal(h.net.length, 0);
+});
+
+test('same-bearer detached page controls cannot navigate, retry or download in a new profile', async () => {
+  const h = harness({ responses: { catalog: fullLitresPage(100) } });
+  await h.litres.renderLibrary();
+  const [, loadOld, holderOld] = h.profile.children[0].children;
+  await loadOld.onclick();
+  const old = shelfOf(holderOld, 0);
+  const oldDownload = old.cards.children[0].children[2].children[0];
+  h.litres.replaceProfile();
+  const count = h.net.length;
+  await old.next.onclick();
+  await old.retry.onclick();
+  await oldDownload.onclick();
+  assert.equal(h.net.length, count);
+  await h.litres.renderLibrary();
+  const [, loadNew, holderNew] = h.profile.children[0].children;
+  await loadNew.onclick();
+  assert.equal(h.net.length, count + 2);
+  assert.equal(shelfOf(holderNew, 0).cards.children.length, 10);
+  await old.next.onclick();
+  await oldDownload.onclick();
+  assert.equal(h.net.length, count + 2);
+});
+
+for (const status of [401, 409]) {
+  for (const changeBearer of [false, true]) {
+    test('late old-view ' + status + ' fences only a current view of the same bearer: ' + changeBearer, async () => {
+      const responses = { catalog: fullLitresPage(100), subscription: fullLitresPage(200) };
+      const h = harness({ responses });
+      await h.litres.renderLibrary();
+      const [, oldLoad, oldHolder] = h.profile.children[0].children;
+      await oldLoad.onclick();
+      let finish;
+      responses.catalog = () => new Promise(resolve => { finish = resolve; });
+      const late = shelfOf(oldHolder, 0).next.onclick();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(typeof finish, 'function');
+      h.litres.replaceProfile();
+      if (changeBearer) h.setToken({ access_token: 'cp_other_fixture' });
+      responses.catalog = fullLitresPage(300);
+      await h.litres.renderLibrary();
+      const [note, load, holder] = h.profile.children[0].children;
+      await load.onclick();
+      const button = shelfOf(holder, 0).cards.children[0].children[2].children[0];
+      finish({ status, body: JSON.stringify({ detail: 'Changed access' }) });
+      await late;
+      if (changeBearer) {
+        assert.equal(holder.hidden, false);
+        assert.equal(holder.children.length, 2);
+        assert.equal(shelfOf(holder, 0).cards.children[0].children[0].textContent, 'Книга 300');
+      } else {
+        assert.equal(holder.hidden, true);
+        assert.equal(holder.children.length, 0);
+        assert.match(note.textContent, new RegExp('HTTP ' + status));
+        assert.equal(load.disabled, false);
+        const count = h.net.length;
+        await button.onclick();
+        assert.equal(h.net.length, count);
+        await load.onclick();
+        assert.equal(holder.children.length, 2);
+      }
+    });
+  }
+}
+
+test('late denial during replacement version read is carried into current panel', async () => {
+  const responses = { catalog: fullLitresPage(100) };
+  let holdVersion = false, finishVersion;
+  const h = harness({ responses, version: () => holdVersion
+    ? new Promise(resolve => { finishVersion = resolve; }) : Promise.resolve('1.7.5') });
+  await h.litres.renderLibrary();
+  const [, oldLoad, oldHolder] = h.profile.children[0].children;
+  await oldLoad.onclick();
+  let finish;
+  responses.catalog = () => new Promise(resolve => { finish = resolve; });
+  const late = shelfOf(oldHolder, 0).next.onclick();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(typeof finish, 'function');
+  h.litres.replaceProfile();
+  holdVersion = true;
+  const pending = h.litres.renderLibrary();
+  finish({ status: 409, body: '{}' });
+  await late;
+  finishVersion('1.7.5');
+  await pending;
+  const [note, load, holder] = h.profile.children[0].children;
+  assert.match(note.textContent, /HTTP 409/);
+  assert.equal(holder.hidden, true);
+  assert.equal(load.disabled, false);
+  responses.catalog = fullLitresPage(300);
+  await load.onclick();
+  assert.equal(holder.children.length, 2);
+});
 
 test('oversized page fails closed instead of creating arbitrarily many cards', async () => {
   const h = harness({ responses: { catalog: { status: 200, body: JSON.stringify({
